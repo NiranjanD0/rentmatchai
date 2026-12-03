@@ -257,7 +257,7 @@ rentmatchai/
 │       ├── hooks/                 # toast, breakpoint, resize observer
 │       ├── services/              # apiClient, auth, property, aiSearch, admin
 │       └── constants/
-├── tests/gui/                     # Playwright + pytest GUI tests
+├── docs/testing/tests/gui/        # Playwright + pytest GUI tests
 ├── docs/                          # SRS, sprints, use cases, diagrams, test reports,
 │                                  # privacy and terms, schema reference
 ├── .agents/                       # AI-assistant workflow rules
@@ -524,12 +524,12 @@ The project has several layers of testing, documented in [`docs/testing/`](docs/
 | Functional tests | `backend/scripts/functional/run_functional_tests.py` | See [`functional-testing.md`](docs/testing/functional-testing.md) |
 | Non-functional (performance, security) | `backend/scripts/nfr/` (`run_nfr_checks.py`, `locustfile.py`, `scale_check.py`) | See [`non-functional-testing.md`](docs/testing/non-functional-testing.md) |
 | Mutation testing | `backend/scripts/mutation/` (mutmut, needs Linux/macOS/WSL/Docker) | See [`mutation-testing.md`](docs/testing/mutation-testing.md) |
-| GUI tests | `tests/gui/` (Playwright + pytest) | See [`gui-testing.md`](docs/testing/gui-testing.md) |
+| GUI tests | `docs/testing/tests/gui/` (Playwright + pytest) | See [`gui-testing.md`](docs/testing/gui-testing.md) |
 | Frontend lint | `frontend/` | `npm run lint` |
 
 Backend tests need a PostgreSQL instance and a separate `TEST_DATABASE_URL`. The test database is dropped and rebuilt from the Alembic migrations on each run, so **never point it at real data**.
 
-GUI tests need the backend on `127.0.0.1:8001` using the `rentmatch_gui` database and the frontend on `localhost:3000` with `NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:8001/api/v1`. The setup is described at the top of `tests/gui/conftest.py`.
+GUI tests need the backend on `127.0.0.1:8001` using the `rentmatch_gui` database and the frontend on `localhost:3000` with `NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:8001/api/v1`. The setup is described at the top of `docs/testing/tests/gui/conftest.py`.
 
 > ⚠️ The committed `backend/tests/conftest.py` still imports `hash_password` and `app.models.user`, which no longer exist, so `pytest` does not start until that is fixed. See [Known limitations](#known-limitations).
 

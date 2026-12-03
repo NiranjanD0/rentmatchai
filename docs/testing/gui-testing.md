@@ -21,7 +21,7 @@ Every test ran in three browser engines: **Chromium** (Chrome, Edge), **Firefox*
 | Backend | the project's FastAPI app on `http://127.0.0.1:8001` |
 | Database | PostgreSQL 17, separate database `rentmatch_gui` |
 | Test data | 3 accounts (1 landlord, 2 tenants) and 12 Gandhinagar listings from [`backend/scripts/gui/seed_gui_data.py`](../../backend/scripts/gui/seed_gui_data.py). At the start of each run all tables are emptied and the seed is added again, so every run starts the same |
-| Tests | [`tests/gui/`](../../tests/gui/) – 4 files, 38 tests |
+| Tests | [`docs/testing/tests/gui/`](./tests/gui/) – 4 files, 38 tests |
 | AI / email | no Gemini/OpenAI or Resend key, so AI search uses its fallback and the signup code is not emailed (see below) |
 
 We used the production build because the development server shows a Next.js debug button in the bottom-left corner that covers the account menu, and because users see the production build.

@@ -66,7 +66,7 @@ Built for **IT314 Software Engineering** (Dhirubhai Ambani University, Autumn 20
 ### Accounts and security
 - Registration and login for tenants and landlords, with role-based access control (tenant / landlord / admin).
 - **Google sign-in** (Google Identity Services ID token, verified server-side).
-- JWT access tokens (60 min) and refresh tokens (7 days), bcrypt password hashing, and a password policy.
+- JWT bearer access tokens (60 min), bcrypt password hashing, and a password policy.
 - **Email OTP verification** at signup, plus **forgot-password** and **reset-password** by OTP (hashed OTPs, expiry, attempt limit, resend cooldown). Emails are sent through Resend: welcome, OTP, and password-changed notices.
 - Landlords must provide a valid 10-digit WhatsApp/phone number before they can create listings.
 - Profile editing, password change, and self-service **account deletion**.
@@ -344,9 +344,7 @@ python scripts/backfill_embeddings.py   # needs GEMINI_API_KEY; adds embeddings 
 python scripts/gui/seed_gui_data.py     # 3 accounts + 12 Gandhinagar listings into an EMPTY db
 ```
 
-`scripts/gui/seed_gui_data.py` creates test accounts with the shared password `GuiTest-Pass-2026`
-(`gui.landlord@example.com`, `gui.tenant.a@example.com`, `gui.tenant.b@example.com`). Use them for local testing only.
-Set `DATABASE_URL` in the command to point it at a throwaway database.
+`scripts/gui/seed_gui_data.py` creates local test accounts and sample Gandhinagar listings. Use it only with an empty, throwaway database; never point it at production data.
 
 ### 4. Frontend
 
@@ -382,7 +380,6 @@ The `user_roles` table has the columns `user_id` and `role` (`tenant`, `landlord
 | `SECRET_KEY` | ✅ | JWT signing key. Use a long random value in any shared environment |
 | `JWT_ALGORITHM` | | Default `HS256` |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | | Default `60` |
-| `REFRESH_TOKEN_EXPIRE_DAYS` | | Default `7` |
 | `ENVIRONMENT` | | `development` or `production` |
 | `CORS_ORIGINS` | | Comma-separated allowed origins. `https://*.vercel.app` is also allowed by regex |
 | `TEST_DATABASE_URL` | for tests | Separate database that pytest drops and recreates. Never point at real data |
@@ -420,9 +417,9 @@ All routes are under `/api/v1`. Interactive docs: `/docs`. Role shorthand: 🔓 
 | Method | Path | Access | Description |
 | :--- | :--- | :---: | :--- |
 | POST | `/register` | 🔓 | Register a tenant or landlord |
-| POST | `/login` | 🔓 | Email and password login, returns tokens |
+| POST | `/login` | 🔓 | Email and password login, returns a bearer access token |
 | POST | `/google` | 🔓 | Sign in or sign up with a Google ID token |
-| POST | `/logout` | 🔑 | End session (client discards tokens) |
+| POST | `/logout` | 🔑 | Logout response; the frontend discards its access token |
 | POST | `/send-email-otp` | 🔓 | Send signup email verification OTP |
 | POST | `/verify-email-otp` | 🔓 | Verify signup OTP |
 | POST | `/forgot-password` | 🔓 | Email a password-reset OTP |
@@ -580,7 +577,7 @@ These are documented honestly so that reviewers and contributors know what to ex
 - **`create_admin.py` and `backend/tests/conftest.py` are out of date.** Both import `hash_password` and `app.models.user`; the current names are `get_password_hash` and `app.db.models`. The fix is small, and until it lands the admin CLI and the repository's `pytest` suite fail on import.
 - **`scripts/seed_listings.py` is stale.** It expects a `user@example.com` account and seeds US cities. Use `scripts/gui/seed_gui_data.py` for Gandhinagar demo data.
 - **`backend/README.md` describes Sprint 1 only** (auth and users). This root README supersedes it.
-- **Demo users in `frontend/src/constants/initialData.ts`** (`lister@rentmatch.ai`, `tenant@rentmatch.ai`) are front-end fixtures, not accounts created by any backend seed script.
+- **Demo users in `frontend/src/constants/initialData.ts`** are front-end fixtures, not accounts created by any backend seed script.
 - **Images are stored in PostgreSQL** as base64 WebP data URIs. This is simple but will not scale well; object storage (Supabase Storage or S3) is the natural next step.
 - **Embeddings are JSON columns** with similarity computed in Python. This is fine for hundreds of listings; `pgvector` would be needed for large catalogs.
 - **Validation gaps** noted in the test reports (for example rent of 0 or min budget above max budget can return a 500 instead of 422). See `docs/testing/non-functional-testing.md`.

@@ -93,6 +93,7 @@ class PropertyMatchCard(BaseModel):
     semanticScore: Optional[int] = Field(default=None, ge=0, le=100)
     badge: Optional[str] = None
     match_reasons: list[str] = Field(default_factory=list)
+    is_near_miss: bool = False
 
 
 class VisitQuestionCandidate(BaseModel):
@@ -171,3 +172,4 @@ class AISearchQueryResponse(BaseModel):
     highest_available_score: Optional[int] = None
     suggested_threshold: Optional[int] = None
     suggested_match_count: int = 0
+    near_miss_properties: list[PropertyMatchCard] = Field(default_factory=list)

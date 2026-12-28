@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import logging
@@ -418,6 +418,7 @@ def _is_visit_questions_query(ql: str) -> bool:
 MIN_RENT_INR = 1_000.0
 MAX_RENT_INR = 1_000_000.0
 MAX_RETURNED_RESULTS = 20
+MAX_NEAR_MISS_RESULTS = 5
 MAX_LLM_GROUNDING_PROPERTIES = 5
 OVER_BUDGET_TOLERANCE = 1.15
 STRICT_PROPERTY_TYPES: frozenset[str] = frozenset({"pg", "room", "studio"})
@@ -823,29 +824,63 @@ def parse_query_to_filters(
         if not llm_has_intent:
             parsed.intent = det.intent
 
-    # Merge follow-up refinement context if current query is a narrow property-search follow-up
+    # Slot-wise follow-up merging: inherit unspecified slots unless switching city or starting a bare non-refinement turn
     if previous_filters is not None and previous_filters.intent != "visit_questions" and parsed.intent == "search":
-        is_refinement = not parsed.localities and parsed.city is None and not parsed.cities and (
-            parsed.bedrooms is None or parsed.budget_max is None
+        ql = query.lower()
+        prev_cities = {
+            c.strip().lower()
+            for c in (previous_filters.cities or ([previous_filters.city] if previous_filters.city else []))
+            if c and c.strip()
+        }
+        curr_cities = {
+            c.strip().lower()
+            for c in (parsed.cities or ([parsed.city] if parsed.city else []))
+            if c and c.strip()
+        }
+        switched_city = bool(curr_cities and prev_cities and curr_cities.isdisjoint(prev_cities))
+        has_any_slot = _has_structured_filters(parsed)
+        has_refinement_cue = any(
+            phrase in ql
+            for phrase in (
+                "what about", "instead", "under", "below", "above", "over", "between", "from",
+                "cheaper", "make it", "only", "also", "near", "with", "without", "ones", "show me",
+            )
         )
-        if is_refinement and any(
-            phrase in query.lower()
-            for phrase in ("what about", "instead", "under", "cheaper", "make it", "only", "also", "near")
-        ):
-            if not parsed.localities:
-                parsed.localities = previous_filters.localities
-            if parsed.landmark is None:
+        if not switched_city and (has_any_slot or has_refinement_cue):
+            if not parsed.localities and parsed.landmark is None:
+                parsed.localities = list(previous_filters.localities)
                 parsed.landmark = previous_filters.landmark
-            if parsed.city is None:
-                parsed.city = previous_filters.city
-            if not parsed.cities:
-                parsed.cities = previous_filters.cities or ([previous_filters.city] if previous_filters.city else [])
+            if parsed.city is None and not parsed.cities:
+                parsed.cities = list(previous_filters.cities or ([previous_filters.city] if previous_filters.city else []))
+                parsed.city = parsed.cities[0] if parsed.cities else None
             if parsed.bedrooms is None:
                 parsed.bedrooms = previous_filters.bedrooms
-            if parsed.budget_max is None:
-                parsed.budget_max = previous_filters.budget_max
+            if parsed.budget_min is None and previous_filters.budget_min is not None:
+                if parsed.budget_max is None or previous_filters.budget_min <= parsed.budget_max:
+                    parsed.budget_min = previous_filters.budget_min
+            if parsed.budget_max is None and previous_filters.budget_max is not None:
+                if parsed.budget_min is None or previous_filters.budget_max >= parsed.budget_min:
+                    parsed.budget_max = previous_filters.budget_max
             if parsed.furnishing_status is None:
                 parsed.furnishing_status = previous_filters.furnishing_status
+            if parsed.property_type is None:
+                parsed.property_type = previous_filters.property_type
+            if previous_filters.keywords:
+                merged_kw: list[str] = []
+                seen_kw: set[str] = set()
+                for kw in previous_filters.keywords:
+                    if _is_negated_in_text(kw, ql):
+                        continue
+                    key = kw.lower()
+                    if key not in seen_kw:
+                        merged_kw.append(kw)
+                        seen_kw.add(key)
+                for kw in parsed.keywords:
+                    key = kw.lower()
+                    if key not in seen_kw:
+                        merged_kw.append(kw)
+                        seen_kw.add(key)
+                parsed.keywords = merged_kw
 
     return parsed
 
@@ -1102,6 +1137,53 @@ class SearchMatchOutcome:
     suggested_threshold: Optional[int] = None
     suggested_match_count: int = 0
     location_had_no_listings: bool = False
+    near_miss_cards: list[PropertyMatchCard] = field(default_factory=list)
+    effective_filters: Optional[ParsedSearchFilters] = None
+    applied_preferences: bool = False
+
+
+def _build_match_card(
+    idx: int,
+    score: int,
+    rent: float,
+    prop: Property,
+    reasons: list[str],
+    distance_note: Optional[str],
+    semantic_score: Optional[int],
+    is_near_miss: bool = False,
+    min_match_score: int = MATCH_SCORE_THRESHOLD,
+) -> PropertyMatchCard:
+    loc_base = prop.locality or prop.city
+    location_display = f"{loc_base} • {distance_note}" if distance_note else (
+        f"{prop.locality}, {prop.city}" if prop.locality else prop.city
+    )
+    unit_label = "Studio" if prop.property_type == "studio" else f"{prop.bedrooms} BHK"
+    furn_label = _display_furnishing(prop.furnishing_status)
+    beds_display = f"{unit_label} • {furn_label}"
+    card_reasons = list(reasons)
+    if is_near_miss:
+        badge: Optional[str] = "NEAR MISS"
+        card_reasons.append(f"Near miss (below {min_match_score}% threshold)")
+    else:
+        badge = "TOP MATCH" if idx == 0 else None
+    return PropertyMatchCard(
+        id=str(prop.id),
+        title=prop.title,
+        price=f"{_format_inr(rent)}/mo",
+        monthly_rent=rent,
+        location=location_display,
+        locality=prop.locality,
+        city=prop.city,
+        beds=beds_display,
+        bedrooms=prop.bedrooms,
+        furnishing_status=prop.furnishing_status,
+        property_type=prop.property_type,
+        matchScore=score,
+        semanticScore=semantic_score,
+        badge=badge,
+        match_reasons=card_reasons,
+        is_near_miss=is_near_miss,
+    )
 
 
 def _has_structured_filters(filters: ParsedSearchFilters) -> bool:
@@ -1202,6 +1284,7 @@ def search_and_score_properties(
 
     # Soft fallback to user's saved RentalPreference only when query omitted both budget and city/locality
     effective_filters = filters.model_copy(deep=True)
+    applied_preferences = False
     if (
         effective_filters.budget_max is None
         and effective_filters.city is None
@@ -1216,11 +1299,14 @@ def search_and_score_properties(
         if pref:
             if pref.budget_max is not None:
                 effective_filters.budget_max = float(pref.budget_max)
+                applied_preferences = True
             if pref.city and effective_filters.city is None:
                 effective_filters.city = pref.city
                 effective_filters.cities = [pref.city]
+                applied_preferences = True
             if pref.furnishing_status and effective_filters.furnishing_status is None:
                 effective_filters.furnishing_status = pref.furnishing_status  # type: ignore[assignment]
+                applied_preferences = True
 
     candidates = [prop for prop in published if _matches_requested_location(prop, effective_filters)]
     if not candidates:
@@ -1230,6 +1316,8 @@ def search_and_score_properties(
             exact_hits_found=False,
             applied_min_match_score=min_match_score,
             location_had_no_listings=bool(effective_filters.city or effective_filters.cities or effective_filters.localities),
+            effective_filters=effective_filters,
+            applied_preferences=applied_preferences,
         )
 
     amenities_by_prop = _load_property_amenities(db, [p.id for p in candidates])
@@ -1297,39 +1385,39 @@ def search_and_score_properties(
 
     suggested_threshold: Optional[int] = None
     suggested_match_count = 0
+    near_miss_cards: list[PropertyMatchCard] = []
     if not selected and scored:
         highest_available_score, suggested_threshold, suggested_match_count = _compute_smart_recovery(scored)
-
-    cards: list[PropertyMatchCard] = []
-    for idx, (score, rent, prop, reasons, distance_note, semantic_score) in enumerate(selected):
-        loc_base = prop.locality or prop.city
-        location_display = f"{loc_base} • {distance_note}" if distance_note else (
-            f"{prop.locality}, {prop.city}" if prop.locality else prop.city
-        )
-        unit_label = "Studio" if prop.property_type == "studio" else f"{prop.bedrooms} BHK"
-        furn_label = _display_furnishing(prop.furnishing_status)
-        beds_display = f"{unit_label} • {furn_label}"
-
-        badge = "TOP MATCH" if idx == 0 else None
-        cards.append(
-            PropertyMatchCard(
-                id=str(prop.id),
-                title=prop.title,
-                price=f"{_format_inr(rent)}/mo",
-                monthly_rent=rent,
-                location=location_display,
-                locality=prop.locality,
-                city=prop.city,
-                beds=beds_display,
-                bedrooms=prop.bedrooms,
-                furnishing_status=prop.furnishing_status,
-                property_type=prop.property_type,
-                matchScore=score,
-                semanticScore=semantic_score,
-                badge=badge,
-                match_reasons=reasons,
+        near_miss_items = [item for item in scored if item[0] > 0][:MAX_NEAR_MISS_RESULTS]
+        near_miss_cards = [
+            _build_match_card(
+                idx,
+                score,
+                rent,
+                prop,
+                reasons,
+                distance_note,
+                semantic_score,
+                is_near_miss=True,
+                min_match_score=min_match_score,
             )
+            for idx, (score, rent, prop, reasons, distance_note, semantic_score) in enumerate(near_miss_items)
+        ]
+
+    cards = [
+        _build_match_card(
+            idx,
+            score,
+            rent,
+            prop,
+            reasons,
+            distance_note,
+            semantic_score,
+            is_near_miss=False,
+            min_match_score=min_match_score,
         )
+        for idx, (score, rent, prop, reasons, distance_note, semantic_score) in enumerate(selected)
+    ]
 
     return SearchMatchOutcome(
         cards=cards,
@@ -1339,6 +1427,9 @@ def search_and_score_properties(
         highest_available_score=highest_available_score,
         suggested_threshold=suggested_threshold,
         suggested_match_count=suggested_match_count,
+        near_miss_cards=near_miss_cards,
+        effective_filters=effective_filters,
+        applied_preferences=applied_preferences,
     )
 
 
@@ -1377,6 +1468,7 @@ def generate_assistant_response(
     suggested_threshold: Optional[int] = None,
     suggested_match_count: int = 0,
     location_had_no_listings: bool = False,
+    applied_preferences: bool = False,
 ) -> str:
     """Generate a concise natural-language summary strictly grounded in DB properties & stats."""
     if not cards:
@@ -1485,8 +1577,9 @@ def generate_assistant_response(
         constraint_bits.append(f"under {_format_inr(filters.budget_max)}/mo")
     criteria_summary = " ".join(constraint_bits) if constraint_bits else "your criteria"
 
+    pref_note = " (using your saved preferences)" if applied_preferences else ""
     return (
-        f"I searched RentMatch AI's verified inventory for {criteria_summary} and found {len(cards)} matching "
+        f"I searched RentMatch AI's verified inventory for {criteria_summary}{pref_note} and found {len(cards)} matching "
         f"listing{'s' if len(cards) != 1 else ''} above {applied_min_match_score}% match. Top pick: {top.title} at {top.price} in "
         f"{top.location} ({top.matchScore}% match)."
     )

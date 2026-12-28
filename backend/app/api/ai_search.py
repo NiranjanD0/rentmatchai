@@ -143,17 +143,26 @@ def run_ai_search(
     if payload.session_id is not None:
         session = _get_owned_session(db, payload.session_id, current_user.id)
         session_property_ids = _extract_session_property_ids(db, session.id)
-        last_assistant = db.execute(
-            select(SearchMessage)
-            .where(SearchMessage.session_id == session.id, SearchMessage.role == "assistant")
-            .order_by(SearchMessage.created_at.desc())
-            .limit(1)
-        ).scalar_one_or_none()
-        if last_assistant and last_assistant.parsed_filters:
+        recent_assistants = (
+            db.execute(
+                select(SearchMessage)
+                .where(SearchMessage.session_id == session.id, SearchMessage.role == "assistant")
+                .order_by(SearchMessage.created_at.desc())
+                .limit(10)
+            )
+            .scalars()
+            .all()
+        )
+        for msg in recent_assistants:
+            if not msg.parsed_filters:
+                continue
             try:
-                previous_filters = ParsedSearchFilters.model_validate(last_assistant.parsed_filters)
+                candidate_filters = ParsedSearchFilters.model_validate(msg.parsed_filters)
             except Exception:  # noqa: BLE001
-                previous_filters = None
+                continue
+            if candidate_filters.intent != "visit_questions":
+                previous_filters = candidate_filters
+                break
     else:
         session = SearchSession(
             user_id=current_user.id,
@@ -175,6 +184,7 @@ def run_ai_search(
             session_property_ids=session_property_ids,
         )
         cards = []
+        near_miss_cards = []
         applied_score = payload.min_match_score
         highest_score = None
         suggested_thresh = None
@@ -187,7 +197,10 @@ def run_ai_search(
             min_match_score=payload.min_match_score,
             query_text=payload.query,
         )
+        if outcome.effective_filters is not None:
+            filters = outcome.effective_filters
         cards = outcome.cards
+        near_miss_cards = outcome.near_miss_cards
         visit_questions_block = None
         assistant_text = generate_assistant_response(
             query=payload.query,
@@ -200,6 +213,7 @@ def run_ai_search(
             suggested_threshold=outcome.suggested_threshold,
             suggested_match_count=outcome.suggested_match_count,
             location_had_no_listings=outcome.location_had_no_listings,
+            applied_preferences=outcome.applied_preferences,
         )
         applied_score = outcome.applied_min_match_score
         highest_score = outcome.highest_available_score
@@ -236,6 +250,7 @@ def run_ai_search(
         highest_available_score=highest_score,
         suggested_threshold=suggested_thresh,
         suggested_match_count=suggested_count,
+        near_miss_properties=near_miss_cards,
     )
 
 

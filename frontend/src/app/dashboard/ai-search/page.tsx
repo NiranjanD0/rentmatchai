@@ -83,19 +83,32 @@ const SUGGESTIONS = [
 function formatFilterChips(filters?: ParsedSearchFilters | null): string[] {
   if (!filters) return [];
   const chips: string[] = [];
-  if (filters.bedrooms != null) chips.push(`${filters.bedrooms} BHK`);
-  if (filters.property_type) chips.push(filters.property_type);
-  if (filters.furnishing_status) chips.push(filters.furnishing_status);
-  if (filters.budget_max != null) chips.push(`Under ₹${Number(filters.budget_max).toLocaleString('en-IN')}`);
-  if (filters.budget_min != null) chips.push(`From ₹${Number(filters.budget_min).toLocaleString('en-IN')}`);
+  const seen = new Set<string>();
+  const pushUnique = (label: string) => {
+    const key = label.trim().toLowerCase();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    chips.push(label);
+  };
+  if (filters.bedrooms != null) pushUnique(`${filters.bedrooms} BHK`);
+  if (filters.property_type) pushUnique(filters.property_type);
+  if (filters.furnishing_status) pushUnique(filters.furnishing_status);
+  if (filters.budget_min != null) pushUnique(`From ₹${Number(filters.budget_min).toLocaleString('en-IN')}`);
+  if (filters.budget_max != null) pushUnique(`Under ₹${Number(filters.budget_max).toLocaleString('en-IN')}`);
   for (const loc of filters.localities.slice(0, 3)) {
-    chips.push(loc);
+    pushUnique(loc);
   }
-  if (
-    filters.city &&
-    !filters.localities.some((loc) => loc.toLowerCase() === filters.city?.toLowerCase())
-  ) {
-    chips.push(filters.city);
+  if (filters.landmark) {
+    pushUnique(filters.landmark);
+  }
+  const cityList =
+    filters.cities && filters.cities.length > 0
+      ? filters.cities
+      : filters.city
+        ? [filters.city]
+        : [];
+  for (const c of cityList) {
+    pushUnique(c);
   }
   return chips;
 }
@@ -186,7 +199,11 @@ export default function AISearchPage() {
     void loadHistory();
   }, [loadHistory]);
 
-  const handleSendMessage = async (textToSend?: string, overridePropertyId?: string | null) => {
+  const handleSendMessage = async (
+    textToSend?: string,
+    overridePropertyId?: string | null,
+    overrideMinMatchScore?: number,
+  ) => {
     const text = (textToSend ?? inputValue).trim();
     if (!text || isTyping) return;
     if (!token) {
@@ -214,13 +231,29 @@ export default function AISearchPage() {
     setIsTyping(true);
 
     try {
-      const result = await AISearchService.query(token, text, activeHistoryId || null, targetPropertyId);
+      const result = await AISearchService.query(
+        token,
+        text,
+        activeHistoryId || null,
+        targetPropertyId,
+        overrideMinMatchScore,
+      );
       setActiveHistoryId(result.session.id);
+
+      const enrichedAssistantMessage: ChatMessage = {
+        ...result.assistant_message,
+        applied_min_match_score: result.applied_min_match_score,
+        highest_available_score: result.highest_available_score,
+        suggested_threshold: result.suggested_threshold,
+        suggested_match_count: result.suggested_match_count,
+        near_miss_properties: result.near_miss_properties,
+        source_query: text,
+      };
 
       setMessages((prev) => [
         ...prev.filter((m) => m.id !== tempUserId),
         result.user_message,
-        result.assistant_message,
+        enrichedAssistantMessage,
       ]);
 
       setHistoryItems((prev) => [
@@ -474,7 +507,7 @@ export default function AISearchPage() {
                                   <div className="mt-3.5 pt-3 border-t border-zinc-100 dark:border-zinc-800/80 space-y-2.5">
                                     <div className="flex items-center justify-between text-[10px] font-medium text-zinc-500 dark:text-zinc-400">
                                       <span>
-                                        {sortedProperties.length} matching {sortedProperties.length === 1 ? 'property' : 'properties'} (&gt;50% match)
+                                        {sortedProperties.length} matching {sortedProperties.length === 1 ? 'property' : 'properties'} (&gt;{msg.applied_min_match_score ?? 50}% match)
                                       </span>
                                       <span>Sorted by highest match</span>
                                     </div>
@@ -671,30 +704,109 @@ export default function AISearchPage() {
                                   </div>
                                 )}
 
-                                {/* Empty Search Results (>50% threshold) */}
-                                {hasEmptySearchResults && (
-                                  <div className="mt-3.5 pt-3 border-t border-zinc-100 dark:border-zinc-800/80">
-                                    <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-950/70 border border-dashed border-zinc-200 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                                      <div className="min-w-0">
-                                        <p className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-                                          No listings scored above 50% match
-                                        </p>
-                                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
-                                          Try relaxing your budget, locality, or bedroom count and search again.
-                                        </p>
+                                {/* Empty Search Results (dynamic threshold & near-miss recovery) */}
+                                {hasEmptySearchResults && (() => {
+                                  const appliedThreshold = msg.applied_min_match_score ?? 50;
+                                  const nearMisses = msg.near_miss_properties ?? [];
+                                  const noListingsInLocation =
+                                    msg.highest_available_score === null ||
+                                    msg.content.startsWith('No listed properties were found in');
+                                  const canRetryLowerThreshold =
+                                    msg.suggested_threshold != null &&
+                                    (msg.suggested_match_count ?? 0) > 0 &&
+                                    Boolean(msg.source_query);
+                                  return (
+                                    <div className="mt-3.5 pt-3 border-t border-zinc-100 dark:border-zinc-800/80 space-y-2.5">
+                                      <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-950/70 border border-dashed border-zinc-200 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                        <div className="min-w-0">
+                                          <p className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                                            {noListingsInLocation
+                                              ? 'No listed properties found for that location'
+                                              : `No listings scored above ${appliedThreshold}% match`}
+                                          </p>
+                                          <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                                            {noListingsInLocation
+                                              ? 'Try searching a nearby area or another city.'
+                                              : msg.highest_available_score != null
+                                                ? `Highest available match score is ${msg.highest_available_score}%.`
+                                                : 'Try relaxing your budget, locality, or bedroom count and search again.'}
+                                          </p>
+                                        </div>
+                                        <div className="flex items-center gap-2 shrink-0">
+                                          {canRetryLowerThreshold && (
+                                            <Button
+                                              type="button"
+                                              variant="default"
+                                              size="xs"
+                                              disabled={isTyping}
+                                              onClick={() =>
+                                                void handleSendMessage(
+                                                  msg.source_query,
+                                                  null,
+                                                  msg.suggested_threshold ?? 0,
+                                                )
+                                              }
+                                              className="shrink-0 text-[11px] h-7 cursor-pointer"
+                                            >
+                                              Retry with {msg.suggested_threshold}% threshold
+                                            </Button>
+                                          )}
+                                          <Button
+                                            type="button"
+                                            variant="outline"
+                                            size="xs"
+                                            onClick={handleNewChat}
+                                            className="shrink-0 text-[11px] h-7 cursor-pointer"
+                                          >
+                                            New Search
+                                          </Button>
+                                        </div>
                                       </div>
-                                      <Button
-                                        type="button"
-                                        variant="outline"
-                                        size="xs"
-                                        onClick={handleNewChat}
-                                        className="shrink-0 text-[11px] h-7 cursor-pointer"
-                                      >
-                                        New Search
-                                      </Button>
+
+                                      {nearMisses.length > 0 && (
+                                        <div className="space-y-2">
+                                          <div className="text-[10px] font-medium text-zinc-500 dark:text-zinc-400">
+                                            Closest near-miss listings (below {appliedThreshold}% threshold)
+                                          </div>
+                                          {nearMisses.map((prop, idx) => (
+                                            <div
+                                              key={prop.id || idx}
+                                              onClick={() => prop.id && router.push(`/properties/${prop.id}`)}
+                                              className={`p-3 rounded-xl bg-zinc-50/70 dark:bg-zinc-950/50 border border-dashed border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-2xs ${
+                                                prop.id ? 'cursor-pointer' : ''
+                                              }`}
+                                            >
+                                              <div className="min-w-0">
+                                                <div className="flex items-center gap-2">
+                                                  <span className="font-semibold text-xs sm:text-sm text-zinc-900 dark:text-white truncate">
+                                                    {prop.title}
+                                                  </span>
+                                                  <span className="text-[9px] uppercase font-bold tracking-wider px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-400 border border-amber-500/30 shrink-0">
+                                                    {prop.badge || 'NEAR MISS'}
+                                                  </span>
+                                                </div>
+                                                <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate mt-0.5">
+                                                  {prop.location}
+                                                </div>
+                                                <div className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300 mt-1">
+                                                  {prop.beds}
+                                                </div>
+                                              </div>
+                                              <div className="text-left sm:text-right shrink-0 gap-1.5 flex flex-row sm:flex-col items-center sm:items-end justify-between w-full sm:w-auto">
+                                                <div className="text-xs sm:text-sm font-bold text-zinc-900 dark:text-white tabular-nums">
+                                                  {prop.price}
+                                                </div>
+                                                <div className="inline-flex items-center px-2 py-0.5 rounded-md bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-500/20 text-[11px] font-semibold tabular-nums">
+                                                  Match: {prop.matchScore}%
+                                                </div>
+                                              </div>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      )}
                                     </div>
-                                  </div>
-                                )}
+                                  );
+                                })()}
                               </BubbleContent>
                             </Bubble>
                           </MessageContent>

@@ -461,24 +461,24 @@ def test_city_filtering_compatible_with_hybrid_semantic_and_smart_recovery(multi
     assert len(cards) == 2
     assert all(c["city"] == "Ahmedabad" for c in cards)
     assert all(c["semanticScore"] is not None for c in cards)
-    # Thaltej Sunrise 2 BHK: rule=100, semantic=60 -> 70 + 18 = 88
+    # Thaltej Sunrise 2 BHK: rule=100, raw_sim=0.60 -> bounded re-rank adjustment (-1) -> 99
     assert cards[0]["title"] == "Thaltej Sunrise 2 BHK"
     assert cards[0]["semanticScore"] == 60
-    assert cards[0]["matchScore"] == 88
+    assert cards[0]["matchScore"] == 99
 
-    # High threshold check: smart recovery computes against Ahmedabad candidates only (top=88 -> suggested=85)
+    # High threshold check: smart recovery computes against Ahmedabad candidates only (top=99 -> suggested=95)
     with (
         patch("app.services.ai_search._call_llm", return_value=None),
         patch("app.services.ai_search.generate_embedding", return_value=[1.0, 0.0]),
     ):
         res_rec = client.post(
             "/api/v1/ai-search/query",
-            json={"query": "2 BHK furnished in ahmedabad under ₹22,000", "min_match_score": 95},
+            json={"query": "2 BHK furnished in ahmedabad under ₹22,000", "min_match_score": 99},
         )
     assert res_rec.status_code == 200
     rec_body = res_rec.json()
     assert rec_body["assistant_message"]["properties"] == []
-    assert rec_body["applied_min_match_score"] == 95
-    assert rec_body["highest_available_score"] == 88
-    assert rec_body["suggested_threshold"] == 85
+    assert rec_body["applied_min_match_score"] == 99
+    assert rec_body["highest_available_score"] == 99
+    assert rec_body["suggested_threshold"] == 95
     assert rec_body["suggested_match_count"] == 1

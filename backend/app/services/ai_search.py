@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import lru_cache
 import json
 import logging
 import math
@@ -250,35 +249,62 @@ def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * radius * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
-@lru_cache(maxsize=64)
-def _geocode_with_google(place_query: str) -> Optional[tuple[float, float]]:
+_GEOCODE_CACHE_MAX_SIZE = 128
+_geocode_cache: dict[tuple[str, str], tuple[float, float]] = {}
+
+SAME_CITY_LOCATION_FLOOR = 12.0
+SEMANTIC_BASELINE_SIM = 0.65
+SEMANTIC_MAX_ADJUST = 8
+_UNRESOLVED = object()
+
+
+def _geocode_with_google(place_query: str, city: Optional[str] = None) -> Optional[tuple[float, float]]:
     if not settings.GOOGLE_MAPS_API_KEY:
         return None
+    clean_place = (place_query or "").strip()
+    if not clean_place:
+        return None
+    clean_city = (city or "").strip()
+    cache_key = (clean_place.lower(), clean_city.lower())
+    cached = _geocode_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    address = f"{clean_place}, {clean_city}, India" if clean_city else f"{clean_place}, India"
     try:
         with httpx.Client(timeout=4.0) as client:
             resp = client.get(
                 "https://maps.googleapis.com/maps/api/geocode/json",
-                params={"address": f"{place_query}, Gandhinagar, Gujarat, India", "key": settings.GOOGLE_MAPS_API_KEY},
+                params={"address": address, "key": settings.GOOGLE_MAPS_API_KEY},
             )
             resp.raise_for_status()
             payload = resp.json()
             results = payload.get("results") or []
             if results:
                 loc = results[0]["geometry"]["location"]
-                return float(loc["lat"]), float(loc["lng"])
+                coords = (float(loc["lat"]), float(loc["lng"]))
+                if len(_geocode_cache) >= _GEOCODE_CACHE_MAX_SIZE:
+                    _geocode_cache.pop(next(iter(_geocode_cache)))
+                _geocode_cache[cache_key] = coords
+                return coords
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Google Maps geocoding fallback skipped for %r: %s", place_query, exc)
+        logger.debug("Google Maps geocoding fallback skipped for %r: %s", address, exc)
     return None
 
 
-def _resolve_coords(place: Optional[str]) -> Optional[tuple[float, float]]:
+_geocode_with_google.cache_clear = _geocode_cache.clear  # type: ignore[attr-defined]
+
+
+def _resolve_coords(place: Optional[str], city: Optional[str] = None) -> Optional[tuple[float, float]]:
     if not place:
         return None
     norm = place.strip().lower()
-    for key, coords in GANDHINAGAR_COORDS.items():
-        if key in norm:
-            return coords
-    return _geocode_with_google(place)
+    city_norm = (city or "").strip().lower()
+    if not city_norm or city_norm == "gandhinagar":
+        for key, coords in GANDHINAGAR_COORDS.items():
+            if key in norm:
+                return coords
+    return _geocode_with_google(place, city=city)
 
 
 def _format_inr(amount: float | int) -> str:
@@ -920,6 +946,7 @@ def _score_property(
     prop: Property,
     amenities: list[str],
     filters: ParsedSearchFilters,
+    target_coords: Any = _UNRESOLVED,
 ) -> tuple[int, list[str], Optional[str]]:
     """Deterministic, explainable 0-100 match scoring with hard constraint gates (NFR-21)."""
     earned = 0.0
@@ -927,27 +954,31 @@ def _score_property(
     reasons: list[str] = []
 
     rent = float(prop.monthly_rent)
-    prop_text = " ".join(
-        filter(None, [prop.title, prop.description, prop.locality, prop.address_line, prop.city, *amenities])
-    ).lower()
+    loc_match_text = " ".join(filter(None, [prop.locality, prop.address_line, prop.title])).lower()
     structured_kw_text = (prop.title or "").lower()
-    prop_loc = (prop.locality or "").lower()
     prop_city = (prop.city or "").lower()
 
     # Hierarchy weights: Location (40/35) > Price Range (35) > Specs: BHK (16), Furnishing (8), Type (6) > Amenities (15)
     # 1. Location / Landmark proximity (Priority 1: weight 40, or 35 for city-only)
+    target_cities = filters.cities or ([filters.city] if filters.city else [])
+    primary_target_city = target_cities[0] if target_cities else None
+    target_label = filters.landmark or (filters.localities[0] if filters.localities else None)
+
     distance_note: Optional[str] = None
-    target_coords = _resolve_coords(filters.landmark or (filters.localities[0] if filters.localities else None))
+    resolved_target_coords: Optional[tuple[float, float]] = (
+        _resolve_coords(target_label, city=primary_target_city)
+        if target_coords is _UNRESOLVED
+        else target_coords
+    )
     prop_coords: Optional[tuple[float, float]] = None
     if prop.latitude is not None and prop.longitude is not None:
         prop_coords = (float(prop.latitude), float(prop.longitude))
     elif prop.locality:
-        prop_coords = _resolve_coords(prop.locality)
+        prop_coords = _resolve_coords(prop.locality, city=prop.city)
 
-    if target_coords and prop_coords and (filters.landmark or filters.localities):
-        dist_km = _haversine_km(prop_coords[0], prop_coords[1], target_coords[0], target_coords[1])
+    if resolved_target_coords and prop_coords and target_label:
+        dist_km = _haversine_km(prop_coords[0], prop_coords[1], resolved_target_coords[0], resolved_target_coords[1])
         est_min = max(3, round(dist_km * 3.0))
-        target_label = filters.landmark or filters.localities[0]
         if dist_km <= 0.6:
             distance_note = f"Near {target_label}"
         else:
@@ -957,31 +988,36 @@ def _score_property(
     if gate_failure is not None:
         return 0, [gate_failure], distance_note
 
-    target_cities = filters.cities or ([filters.city] if filters.city else [])
     if filters.localities or filters.landmark:
         possible += 40.0
-        targets = [t.lower() for t in filters.localities]
-        if filters.landmark and filters.landmark.lower() not in targets:
-            targets.append(filters.landmark.lower())
+        target_names: list[str] = []
+        for candidate in list(filters.localities) + ([filters.landmark] if filters.landmark else []):
+            if candidate and candidate.lower() not in {t.lower() for t in target_names}:
+                target_names.append(candidate)
 
-        direct_loc_match = any(t in prop_loc or t in prop_text for t in targets)
-        if direct_loc_match:
+        matched_name = next((t for t in target_names if _text_contains_term(loc_match_text, t)), None)
+        same_city_floor = (
+            SAME_CITY_LOCATION_FLOOR
+            if any(_text_contains_term(prop_city, c) for c in target_cities)
+            else 0.0
+        )
+        if matched_name is not None:
             earned += 40.0
-            matched_name = next((t for t in (filters.localities + ([filters.landmark] if filters.landmark else [])) if t.lower() in prop_loc or t.lower() in prop_text), filters.landmark or "target area")
             reasons.append(f"Located near {matched_name}")
-        elif target_coords and prop_coords:
-            dist_km = _haversine_km(prop_coords[0], prop_coords[1], target_coords[0], target_coords[1])
-            if dist_km <= 3.5:
-                earned += 34.0
-                reasons.append(distance_note or "Close commute")
-            elif dist_km <= 7.0:
-                earned += 24.0
-                reasons.append(distance_note or "Reasonable commute")
-        elif any(c.lower() in prop_city for c in target_cities):
-            earned += 12.0
+        elif resolved_target_coords and prop_coords:
+            dist_km = _haversine_km(prop_coords[0], prop_coords[1], resolved_target_coords[0], resolved_target_coords[1])
+            dist_score = 40.0 * max(0.0, 1.0 - dist_km / 10.0)
+            earned += max(dist_score, same_city_floor)
+            if dist_score >= same_city_floor and dist_score > 0.0:
+                reasons.append(distance_note or ("Close commute" if dist_km <= 3.5 else "Reasonable commute"))
+            elif same_city_floor > 0.0:
+                reasons.append(distance_note or f"In {prop.city}")
+        elif same_city_floor > 0.0:
+            earned += same_city_floor
+            reasons.append(f"In {prop.city}")
     elif target_cities:
         possible += 35.0
-        if any(_text_contains_term(prop_city, c) or _text_contains_term(prop_text, c) for c in target_cities):
+        if any(_text_contains_term(prop_city, c) or _text_contains_term(loc_match_text, c) for c in target_cities):
             earned += 35.0
             reasons.append(f"In {prop.city}")
 
@@ -1200,9 +1236,18 @@ def search_and_score_properties(
     stats = compute_locality_stats(candidates, effective_filters.localities)
     has_structured = _has_structured_filters(effective_filters)
 
+    # Resolve target landmark/locality coordinates once per query outside the scoring loop
+    target_label = effective_filters.landmark or (
+        effective_filters.localities[0] if effective_filters.localities else None
+    )
+    primary_target_city = effective_filters.city or (
+        effective_filters.cities[0] if effective_filters.cities else None
+    )
+    target_coords = _resolve_coords(target_label, city=primary_target_city) if target_label else None
+
     query_vec: Optional[list[float]] = None
     if query_text and query_text.strip():
-        query_vec = generate_embedding(query_text.strip())
+        query_vec = generate_embedding(query_text.strip(), task_type="RETRIEVAL_QUERY")
 
     scored: list[tuple[int, float, Property, list[str], Optional[str], Optional[int]]] = []
     for prop in candidates:
@@ -1214,6 +1259,7 @@ def search_and_score_properties(
             prop,
             prop_amenities,
             effective_filters,
+            target_coords=target_coords,
         )
 
         semantic_score: Optional[int] = None
@@ -1223,8 +1269,14 @@ def search_and_score_properties(
             raw_sim = max(0.0, min(1.0, cosine_similarity(query_vec, prop_vec)))
             semantic_score = max(0, min(100, round(raw_sim * 100)))
             if has_structured:
-                # Hybrid blend: 70% deterministic constraints + 30% semantic similarity
-                final_score = round(0.70 * rule_score + 0.30 * semantic_score)
+                # Bounded re-ranker: only adjusts candidates that already clear the rule floor
+                if rule_score > min_match_score:
+                    centered = (raw_sim - SEMANTIC_BASELINE_SIM) / 0.35
+                    bounded = max(-1.0, min(1.0, centered))
+                    adjustment = round(bounded * SEMANTIC_MAX_ADJUST)
+                    final_score = max(0, min(100, rule_score + adjustment))
+                else:
+                    final_score = rule_score
             else:
                 # Purely descriptive query: rank directly by relative semantic similarity
                 final_score = semantic_score

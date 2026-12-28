@@ -246,14 +246,15 @@ def _parse_amenity_query(raw_values: Optional[List[str]]) -> List[str]:
     return normalize_amenity_list(tokens) or []
 
 
-def _sync_property_amenities(db: Session, property_id: UUID, amenity_names: List[str]) -> None:
+def _sync_property_amenities(db: Session, property_id: UUID, amenity_names: List[str]) -> List[str]:
     normalized = normalize_amenity_list(amenity_names) or []
 
     db.query(PropertyAmenity).filter(PropertyAmenity.property_id == property_id).delete(
         synchronize_session=False
     )
     if not normalized:
-        return
+        db.flush()
+        return []
 
     lower_names = [name.lower() for name in normalized]
     existing_rows = (
@@ -275,21 +276,30 @@ def _sync_property_amenities(db: Session, property_id: UUID, amenity_names: List
     for name in normalized:
         amenity_obj = amenities_by_lower[name.lower()]
         db.add(PropertyAmenity(property_id=property_id, amenity_id=amenity_obj.id))
+    db.flush()
+    return sorted(normalized, key=str.lower)
 
 
-def _refresh_property_embedding(db: Session, prop: Property) -> None:
+def _refresh_property_embedding(
+    db: Session,
+    prop: Property,
+    amenities: Optional[List[str]] = None,
+) -> None:
     """Compute and store the semantic embedding vector for a property; clear stale vectors on failure."""
     try:
-        amenity_names = [
-            row[0]
-            for row in db.query(Amenity.name)
-            .join(PropertyAmenity, PropertyAmenity.amenity_id == Amenity.id)
-            .filter(PropertyAmenity.property_id == prop.id)
-            .order_by(Amenity.name.asc())
-            .all()
-        ]
+        if amenities is not None:
+            amenity_names = list(amenities)
+        else:
+            amenity_names = [
+                row[0]
+                for row in db.query(Amenity.name)
+                .join(PropertyAmenity, PropertyAmenity.amenity_id == Amenity.id)
+                .filter(PropertyAmenity.property_id == prop.id)
+                .order_by(Amenity.name.asc())
+                .all()
+            ]
         emb_text = build_property_embedding_text(prop, amenity_names)
-        vector = generate_embedding(emb_text)
+        vector = generate_embedding(emb_text, task_type="RETRIEVAL_DOCUMENT")
         if vector is not None:
             prop.embedding = vector
             prop.embedding_model = EMBEDDING_MODEL
@@ -742,8 +752,9 @@ def create_property(
     new_prop = Property(**data, owner_id=current_user.id, status="published")
     db.add(new_prop)
     db.flush()
+    synced_amenities: List[str] = []
     if amenities_in:
-        _sync_property_amenities(db, new_prop.id, amenities_in)
+        synced_amenities = _sync_property_amenities(db, new_prop.id, amenities_in)
     _persist_property_images(
         db,
         new_prop,
@@ -752,7 +763,7 @@ def create_property(
         image_url,
         uploaded_photo_ids=uploaded_photo_ids,
     )
-    _refresh_property_embedding(db, new_prop)
+    _refresh_property_embedding(db, new_prop, amenities=synced_amenities)
     db.commit()
     db.refresh(new_prop)
     return _serialize_properties_with_images(db, [new_prop])[0]
@@ -794,8 +805,9 @@ def update_property(
     for key, value in update_data.items():
         setattr(prop, key, value)
 
+    synced_amenities: Optional[List[str]] = None
     if has_amenities and amenities_in is not None:
-        _sync_property_amenities(db, prop.id, amenities_in)
+        synced_amenities = _sync_property_amenities(db, prop.id, amenities_in)
 
     if image_fields_present:
         _persist_property_images(
@@ -809,7 +821,7 @@ def update_property(
         )
 
     if update_data or has_amenities:
-        _refresh_property_embedding(db, prop)
+        _refresh_property_embedding(db, prop, amenities=synced_amenities)
 
     db.commit()
     db.refresh(prop)

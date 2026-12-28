@@ -52,7 +52,7 @@ def build_property_embedding_text(prop: Any, amenities: Sequence[str] = ()) -> s
     return " | ".join(parts)
 
 
-def generate_embedding(text: str) -> Optional[list[float]]:
+def generate_embedding(text: str, task_type: Optional[str] = None) -> Optional[list[float]]:
     """Generate an embedding vector using Google Gemini Embedding API; returns None on failure or missing key."""
     cleaned = (text or "").strip()
     if not cleaned:
@@ -68,10 +68,12 @@ def generate_embedding(text: str) -> Optional[list[float]]:
         f"{EMBEDDING_MODEL}:embedContent"
     )
     headers = {"x-goog-api-key": api_key}
-    payload = {
+    payload: dict[str, Any] = {
         "model": f"models/{EMBEDDING_MODEL}",
         "content": {"parts": [{"text": cleaned}]},
     }
+    if task_type:
+        payload["taskType"] = task_type
     try:
         with httpx.Client(timeout=settings.LLM_TIMEOUT_SECONDS) as client:
             resp = client.post(url, json=payload, headers=headers)

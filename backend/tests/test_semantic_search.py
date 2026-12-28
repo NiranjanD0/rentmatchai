@@ -446,12 +446,12 @@ def test_hybrid_budget_and_semantic_ranking(sem_env):
     assert len(props) == 2
     assert props[0]["id"] == str(aligned_prop.id)
     assert props[0]["semanticScore"] == 90
-    # 70% deterministic (100) + 30% semantic (90) = 97
-    assert props[0]["matchScore"] == 97
+    # Bounded semantic re-rank: rule=100, raw_sim=0.90 -> +6 clamped to 100
+    assert props[0]["matchScore"] == 100
     assert props[1]["id"] == str(unaligned_prop.id)
     assert props[1]["semanticScore"] == 20
-    # 70% deterministic (100) + 30% semantic (20) = 76
-    assert props[1]["matchScore"] == 76
+    # Bounded semantic re-rank: rule=100, raw_sim=0.20 -> -8 -> 92
+    assert props[1]["matchScore"] == 92
 
 
 def test_graceful_fallback_when_embedding_returns_none(sem_env):
@@ -518,7 +518,7 @@ def test_semantic_hybrid_respects_min_match_score_and_smart_recovery(sem_env):
         state="Gujarat",
         status="published",
         # cosine similarity with [1.0, 0.0] is ~0.53 -> semanticScore = 53
-        # 70% * 100 + 30% * 53 = 85.9 -> 86
+        # bounded re-rank: rule=100, raw_sim=0.53 -> -3 -> 97
         embedding=[0.53, 0.847998],
         embedding_model=EMBEDDING_MODEL,
         created_at=now,
@@ -534,15 +534,15 @@ def test_semantic_hybrid_respects_min_match_score_and_smart_recovery(sem_env):
     ):
         resp = client.post(
             "/api/v1/ai-search/query",
-            json={"query": "2 BHK under 22000", "min_match_score": 95},
+            json={"query": "2 BHK under 22000", "min_match_score": 98},
         )
 
     assert resp.status_code == 200
     body = resp.json()
     assert body["assistant_message"]["properties"] == []
-    assert body["applied_min_match_score"] == 95
-    assert body["highest_available_score"] == 86
-    assert body["suggested_threshold"] == 85
+    assert body["applied_min_match_score"] == 98
+    assert body["highest_available_score"] == 97
+    assert body["suggested_threshold"] == 95
     assert body["suggested_match_count"] == 1
 
 
@@ -652,7 +652,7 @@ def test_search_does_not_lazily_embed_missing_properties(sem_env):
         )
 
     # Must only call generate_embedding once (for the user's search query), never per listing
-    mock_gen.assert_called_once_with("2 BHK under 22000")
+    mock_gen.assert_called_once_with("2 BHK under 22000", task_type="RETRIEVAL_QUERY")
     assert len(outcome.cards) == 2
     assert all(card.semanticScore is None for card in outcome.cards)
     assert all(card.matchScore == 100 for card in outcome.cards)

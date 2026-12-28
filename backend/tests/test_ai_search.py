@@ -585,7 +585,7 @@ def test_min_match_score_defaults_to_50_and_supports_custom_threshold(test_env):
         description="2 BHK flat in Kudasan.",
         property_type="apartment",
         listing_type="rent",
-        monthly_rent=Decimal("28000.00"),  # over 15% above 22000 -> 0/35 budget (scores ~62%)
+        monthly_rent=Decimal("25000.00"),  # ~13.6% above 22000 (within 15% gate) -> 10/35 budget (scores ~72%)
         bedrooms=2,
         bathrooms=Decimal("2.0"),
         furnishing_status="semi-furnished",  # 5/10 furnishing

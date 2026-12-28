@@ -162,15 +162,52 @@ function mapProperty(apiProperty: ApiProperty, user?: User | null): Property {
   };
 }
 
+const KNOWN_INDIAN_CITIES = new Set([
+  'ahmedabad', 'amdavad', 'gandhinagar', 'surat', 'vadodara', 'baroda', 'rajkot',
+  'mumbai', 'navi mumbai', 'bombay', 'thane', 'pune', 'bengaluru', 'bangalore',
+  'hyderabad', 'chennai', 'delhi', 'new delhi', 'delhi ncr', 'gurugram', 'gurgaon',
+  'noida', 'kolkata', 'jaipur', 'indore', 'kochi', 'chandigarh', 'nagpur', 'lucknow',
+  'bhopal', 'patna', 'visakhapatnam', 'mysuru', 'coimbatore', 'nadiad', 'anand',
+]);
+
+const KNOWN_INDIAN_STATES = new Set([
+  'andhra pradesh', 'arunachal pradesh', 'assam', 'bihar', 'chhattisgarh', 'goa',
+  'gujarat', 'haryana', 'himachal pradesh', 'jharkhand', 'karnataka', 'kerala',
+  'madhya pradesh', 'maharashtra', 'manipur', 'meghalaya', 'mizoram', 'nagaland',
+  'odisha', 'orissa', 'punjab', 'rajasthan', 'sikkim', 'tamil nadu', 'telangana',
+  'tripura', 'uttar pradesh', 'uttarakhand', 'west bengal', 'delhi', 'chandigarh',
+  'puducherry', 'jammu and kashmir', 'ladakh',
+]);
+
 function getLocationFields(location = ''): { locality: string | null; city: string; state: string } {
-  const parts = location.split(',').map((part) => part.trim()).filter(Boolean);
+  const rawParts = location.split(',').map((part) => part.trim()).filter(Boolean);
+  const parts =
+    rawParts.length > 1 && rawParts[rawParts.length - 1].toLowerCase() === 'india'
+      ? rawParts.slice(0, -1)
+      : rawParts;
   if (parts.length === 0) return { locality: null, city: 'India', state: 'India' };
-  if (parts.length === 1) return { locality: null, city: parts[0], state: 'India' };
-  if (parts.length === 2) return { locality: parts[0], city: parts[1], state: 'India' };
+  if (parts.length === 1) {
+    const token = parts[0];
+    if (KNOWN_INDIAN_CITIES.has(token.toLowerCase())) {
+      return { locality: null, city: token, state: 'India' };
+    }
+    return { locality: token, city: token, state: 'India' };
+  }
+  if (parts.length === 2) {
+    return { locality: parts[0], city: parts[1], state: 'India' };
+  }
+  const lastLower = parts[parts.length - 1].toLowerCase();
+  if (KNOWN_INDIAN_STATES.has(lastLower)) {
+    return {
+      locality: parts.slice(0, -2).join(', '),
+      city: parts[parts.length - 2],
+      state: parts[parts.length - 1],
+    };
+  }
   return {
-    locality: parts.slice(0, -2).join(', '),
-    city: parts[parts.length - 2],
-    state: parts[parts.length - 1],
+    locality: parts.slice(0, -1).join(', '),
+    city: parts[parts.length - 1],
+    state: 'India',
   };
 }
 

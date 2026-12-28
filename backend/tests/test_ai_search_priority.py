@@ -346,19 +346,31 @@ def test_query_parser_extracts_city_and_avoids_false_positives():
     assert f4.city is None
     assert f4.bedrooms == 2
 
-    # Verify parse_query_to_filters preserves explicitly named city even if LLM omits or hallucinates Gandhinagar
-    bad_llm_json = json.dumps({
+    # Verify parse_query_to_filters lets LLM's extracted city take priority over regex
+    llm_json_with_city = json.dumps({
         "intent": "search",
         "localities": [],
         "city": "Gandhinagar",
         "bedrooms": 2,
         "furnishing_status": "furnished",
     })
-    with patch("app.services.ai_search._call_llm", return_value=bad_llm_json):
+    with patch("app.services.ai_search._call_llm", return_value=llm_json_with_city):
         parsed = parse_query_to_filters("2BHK furnished in ahmedabad")
-    assert parsed.city == "Ahmedabad"
+    assert parsed.city == "Gandhinagar"
     assert parsed.bedrooms == 2
     assert parsed.furnishing_status == "furnished"
+
+    # When LLM returns city=None, regex fallback fills the explicit city
+    llm_json_no_city = json.dumps({
+        "intent": "search",
+        "localities": [],
+        "city": None,
+        "bedrooms": 2,
+        "furnishing_status": "furnished",
+    })
+    with patch("app.services.ai_search._call_llm", return_value=llm_json_no_city):
+        parsed_fallback = parse_query_to_filters("2BHK furnished in ahmedabad")
+    assert parsed_fallback.city == "Ahmedabad"
 
 
 def test_strict_city_filtering_excludes_other_cities(multi_city_env):
@@ -406,10 +418,9 @@ def test_priority_hierarchy_location_then_budget_then_specs(multi_city_env):
     assert all(c["city"] == "Ahmedabad" for c in cards)
     # 1) Exact match in budget + exact 2 BHK + furnished ranks #1
     assert titles[0] == "Thaltej Sunrise 2 BHK"
-    # 2) In-budget mismatched 1 BHK semi-furnished outranks over-budget exact 2 BHK furnished
+    # 2) In-budget mismatched 1 BHK semi-furnished passes; ₹32,000 (>15% above ₹22,000) is gated out
     assert "Navrangpura Cozy 1 BHK" in titles
-    assert "Bodakdev Skyline 2 BHK" in titles
-    assert titles.index("Navrangpura Cozy 1 BHK") < titles.index("Bodakdev Skyline 2 BHK")
+    assert "Bodakdev Skyline 2 BHK" not in titles
 
 
 def test_zero_match_city_returns_empty_without_leaking_other_cities(multi_city_env):
@@ -447,27 +458,27 @@ def test_city_filtering_compatible_with_hybrid_semantic_and_smart_recovery(multi
         )
     assert res_ok.status_code == 200
     cards = res_ok.json()["assistant_message"]["properties"]
-    assert len(cards) == 3
+    assert len(cards) == 2
     assert all(c["city"] == "Ahmedabad" for c in cards)
     assert all(c["semanticScore"] is not None for c in cards)
-    # Thaltej Sunrise 2 BHK: rule=100, semantic=60 -> 70 + 18 = 88
+    # Thaltej Sunrise 2 BHK: rule=100, raw_sim=0.60 -> bounded re-rank adjustment (-1) -> 99
     assert cards[0]["title"] == "Thaltej Sunrise 2 BHK"
     assert cards[0]["semanticScore"] == 60
-    assert cards[0]["matchScore"] == 88
+    assert cards[0]["matchScore"] == 99
 
-    # High threshold check: smart recovery computes against Ahmedabad candidates only (top=88 -> suggested=85)
+    # High threshold check: smart recovery computes against Ahmedabad candidates only (top=99 -> suggested=95)
     with (
         patch("app.services.ai_search._call_llm", return_value=None),
         patch("app.services.ai_search.generate_embedding", return_value=[1.0, 0.0]),
     ):
         res_rec = client.post(
             "/api/v1/ai-search/query",
-            json={"query": "2 BHK furnished in ahmedabad under ₹22,000", "min_match_score": 95},
+            json={"query": "2 BHK furnished in ahmedabad under ₹22,000", "min_match_score": 99},
         )
     assert res_rec.status_code == 200
     rec_body = res_rec.json()
     assert rec_body["assistant_message"]["properties"] == []
-    assert rec_body["applied_min_match_score"] == 95
-    assert rec_body["highest_available_score"] == 88
-    assert rec_body["suggested_threshold"] == 85
+    assert rec_body["applied_min_match_score"] == 99
+    assert rec_body["highest_available_score"] == 99
+    assert rec_body["suggested_threshold"] == 95
     assert rec_body["suggested_match_count"] == 1

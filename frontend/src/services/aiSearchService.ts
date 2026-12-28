@@ -4,6 +4,7 @@ export interface ParsedSearchFilters {
   intent: 'search' | 'compare' | 'rent_trends' | 'visit_questions';
   localities: string[];
   city?: string | null;
+  cities?: string[];
   bedrooms?: number | null;
   budget_min?: number | null;
   budget_max?: number | null;
@@ -45,6 +46,7 @@ export interface PropertyMatchCard {
   semanticScore?: number | null;
   badge?: string | null;
   match_reasons?: string[];
+  is_near_miss?: boolean;
 }
 
 export interface ChatMessage {
@@ -56,6 +58,12 @@ export interface ChatMessage {
   parsed_filters?: ParsedSearchFilters | null;
   properties?: PropertyMatchCard[];
   visit_questions?: VisitQuestionsBlock | null;
+  applied_min_match_score?: number;
+  highest_available_score?: number | null;
+  suggested_threshold?: number | null;
+  suggested_match_count?: number;
+  near_miss_properties?: PropertyMatchCard[];
+  source_query?: string;
 }
 
 export type HistoryCategory = 'Today' | 'Yesterday' | 'Previous 7 Days' | 'Older';
@@ -78,6 +86,11 @@ export interface AISearchQueryResponse {
   session: HistoryItem;
   user_message: ChatMessage;
   assistant_message: ChatMessage;
+  applied_min_match_score: number;
+  highest_available_score?: number | null;
+  suggested_threshold?: number | null;
+  suggested_match_count: number;
+  near_miss_properties?: PropertyMatchCard[];
 }
 
 export const AISearchService = {
@@ -86,15 +99,20 @@ export const AISearchService = {
     query: string,
     sessionId?: string | null,
     propertyId?: string | null,
+    minMatchScore?: number,
   ): Promise<AISearchQueryResponse> {
+    const body: Record<string, unknown> = {
+      query,
+      session_id: sessionId || null,
+      property_id: propertyId || null,
+    };
+    if (minMatchScore !== undefined) {
+      body.min_match_score = minMatchScore;
+    }
     return apiRequest<AISearchQueryResponse>('/ai-search/query', {
       method: 'POST',
       token,
-      ...jsonBody({
-        query,
-        session_id: sessionId || null,
-        property_id: propertyId || null,
-      }),
+      ...jsonBody(body),
     });
   },
 

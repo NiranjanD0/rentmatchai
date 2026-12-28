@@ -11,6 +11,9 @@ from app.core.config import settings
 from app.api import admin, ai_search, auth, profile, properties
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+# Prevent full request URLs (which may include query-param API keys like Google Geocoding) from logging at INFO
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("rentmatch")
 
 
@@ -26,16 +29,16 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title=f"{settings.PROJECT_NAME} — Sprint 1 (Auth and users)",
+    title=settings.PROJECT_NAME,
     version="0.1.0",
-    description="Registration, JWT login, user profile and rental preferences.",
+    description="AI-powered rental discovery, property management, user profiles, and admin API.",
     lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
-    allow_origin_regex=r"https://.*\.vercel\.app",
+    allow_origin_regex=settings.CORS_ORIGIN_REGEX or None,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

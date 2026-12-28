@@ -388,13 +388,183 @@ def _is_visit_questions_query(ql: str) -> bool:
     return any(re.search(pat, ql) for pat in patterns)
 
 
+# Scoring, parsing, and result caps
+MIN_RENT_INR = 1_000.0
+MAX_RENT_INR = 1_000_000.0
+MAX_RETURNED_RESULTS = 20
+MAX_LLM_GROUNDING_PROPERTIES = 5
+OVER_BUDGET_TOLERANCE = 1.15
+STRICT_PROPERTY_TYPES: frozenset[str] = frozenset({"pg", "room", "studio"})
+
+_AMOUNT_NUM = r"\d[\d,]*(?:\.\d+)?"
+_AMOUNT_SUFFIX = r"(?:k|thousands?|lakhs?|lacs?|l)(?!\w)"
+_CURRENCY_PREFIX = r"(?:₹|rs\.?|inr|rupees?)\s*"
+_NON_BUDGET_UNIT_AFTER = re.compile(
+    r"^\s*(?:(?:st|nd|rd|th)\b|(?:km|kms|kilometers?|kilometres?|m|meters?|metres?|"
+    r"bhk|beds?|bedrooms?|baths?|bathrooms?|sqft|sq\.?\s*ft|square\s*feet|"
+    r"floors?|flr|mins?|minutes?|hrs?|hours?|yrs?|years?|days?|months?|"
+    r"people|person|guests?|members?|sharing)\b)",
+    re.IGNORECASE,
+)
+
+# Extra negation phrases mapped to canonical keywords for both query and listing checks
+_NEGATION_ALIASES: dict[str, tuple[str, ...]] = {
+    "pet friendly": ("pet", "pets", "pet friendly", "pet-friendly"),
+    "bachelor": ("bachelor", "bachelors", "student", "students"),
+    "covered parking": ("covered parking", "car parking", "parking"),
+    "car parking": ("car parking", "covered parking", "parking"),
+    "parking": ("parking", "car parking", "covered parking"),
+    "wi-fi": ("wi-fi", "wifi", "internet", "broadband"),
+    "air conditioning": ("air conditioning", "air conditioner", "ac"),
+    "lift": ("lift", "elevator"),
+    "power backup": ("power backup", "inverter", "generator"),
+}
+
+
+def _is_negated_in_text(keyword: str, text_lower: str) -> bool:
+    """Detect simple explicit negations such as 'no parking', 'pets not allowed', or 'no bachelors'."""
+    kw_norm = re.sub(r"\s+", " ", keyword.strip().lower())
+    if not kw_norm or not text_lower:
+        return False
+    terms = _NEGATION_ALIASES.get(kw_norm, (kw_norm,))
+    for term in terms:
+        esc = re.escape(term)
+        if re.search(rf"\b(?:no|without|not)\s+{esc}\b", text_lower):
+            return True
+        if re.search(rf"\b{esc}\s+(?:is\s+|are\s+)?(?:not\s+allowed|not\s+available|unavailable|prohibited|restricted)\b", text_lower):
+            return True
+    if kw_norm == "bachelor" and re.search(r"\bfamil(?:y|ies)\s+only\b", text_lower):
+        return True
+    return False
+
+
+def _parse_amount(
+    num_str: str,
+    suffix: str = "",
+    has_currency_prefix: bool = False,
+    trailing_text: str = "",
+) -> Optional[float]:
+    """Parse a rent amount with Indian commas, decimals, and k/thousand/lakh suffixes."""
+    suf = (suffix or "").strip().lower()
+    if not (has_currency_prefix or suf) and _NON_BUDGET_UNIT_AFTER.match(trailing_text):
+        return None
+    try:
+        num = float(num_str.replace(",", ""))
+    except ValueError:
+        return None
+    if suf == "k" or suf.startswith("thousand"):
+        num *= 1_000.0
+    elif suf in ("l", "lac", "lacs", "lakh", "lakhs"):
+        num *= 100_000.0
+    if not (MIN_RENT_INR <= num <= MAX_RENT_INR):
+        return None
+    return num
+
+
+def _extract_budget(ql: str) -> tuple[Optional[float], Optional[float], bool, bool]:
+    """Extract (budget_min, budget_max, min_has_explicit_context, max_has_explicit_context)."""
+    budget_min: Optional[float] = None
+    budget_max: Optional[float] = None
+    min_explicit = False
+    max_explicit = False
+
+    range_pat = re.compile(
+        rf"(?P<kw>(?:between|from)\s+)?(?P<c1>{_CURRENCY_PREFIX})?(?P<n1>{_AMOUNT_NUM})\s*(?P<s1>{_AMOUNT_SUFFIX})?"
+        rf"\s*(?:and|to|[-–])\s*"
+        rf"(?P<c2>{_CURRENCY_PREFIX})?(?P<n2>{_AMOUNT_NUM})\s*(?P<s2>{_AMOUNT_SUFFIX})?"
+    )
+    for match in range_pat.finditer(ql):
+        s1 = match.group("s1") or ""
+        s2 = match.group("s2") or ""
+        if not s1 and s2:
+            s1 = s2
+        has_c1 = bool(match.group("c1"))
+        has_c2 = bool(match.group("c2"))
+        trailing = ql[match.end():]
+        if not (match.group("kw") or has_c1 or has_c2 or s1 or s2):
+            if _NON_BUDGET_UNIT_AFTER.match(trailing):
+                continue
+        v1 = _parse_amount(match.group("n1"), s1, has_c1, trailing if not (s1 or has_c1) else "")
+        v2 = _parse_amount(match.group("n2"), s2, has_c2, trailing)
+        if v1 is not None and v2 is not None:
+            if v1 > v2:
+                v1, v2 = v2, v1
+            explicit = bool(has_c1 or has_c2 or s1 or s2)
+            return v1, v2, explicit, explicit
+
+    max_pat = re.compile(
+        rf"(?P<kw>under|below|max|maximum|upto|up\s+to|within|less\s+than|budget\s*(?:of|is|:)?|<=?)\s*"
+        rf"(?P<c>{_CURRENCY_PREFIX})?(?P<n>{_AMOUNT_NUM})\s*(?P<s>{_AMOUNT_SUFFIX})?"
+    )
+    for match in max_pat.finditer(ql):
+        has_c = bool(match.group("c"))
+        suf = match.group("s") or ""
+        val = _parse_amount(match.group("n"), suf, has_c, ql[match.end():])
+        if val is not None:
+            budget_max = val
+            max_explicit = bool(has_c or suf or "budget" in match.group("kw"))
+            break
+
+    min_pat = re.compile(
+        rf"(?:above|over|min|minimum|at\s+least|more\s+than|>=?)\s*"
+        rf"(?P<c>{_CURRENCY_PREFIX})?(?P<n>{_AMOUNT_NUM})\s*(?P<s>{_AMOUNT_SUFFIX})?"
+    )
+    for match in min_pat.finditer(ql):
+        has_c = bool(match.group("c"))
+        suf = match.group("s") or ""
+        val = _parse_amount(match.group("n"), suf, has_c, ql[match.end():])
+        if val is not None:
+            budget_min = val
+            min_explicit = bool(has_c or suf)
+            break
+
+    if budget_min is None and budget_max is None:
+        standalone_pat = re.compile(
+            rf"(?P<c>{_CURRENCY_PREFIX})(?P<n>{_AMOUNT_NUM})\s*(?P<s>{_AMOUNT_SUFFIX})?"
+            rf"|\b(?P<n2>{_AMOUNT_NUM})\s*(?P<s2>{_AMOUNT_SUFFIX})"
+        )
+        for match in standalone_pat.finditer(ql):
+            if match.group("n"):
+                suf = match.group("s") or ""
+                val = _parse_amount(match.group("n"), suf, True, ql[match.end():])
+            else:
+                suf = match.group("s2") or ""
+                val = _parse_amount(match.group("n2"), suf, False, ql[match.end():])
+            if val is not None:
+                budget_max = val
+                max_explicit = True
+                break
+
+    if budget_min is not None and budget_max is not None and budget_min > budget_max:
+        budget_min, budget_max = budget_max, budget_min
+        min_explicit, max_explicit = max_explicit, min_explicit
+
+    return budget_min, budget_max, min_explicit, max_explicit
+
+
+def _extract_explicit_cities(ql: str) -> list[str]:
+    """Return canonical cities explicitly named in lowercased query text, in mention order."""
+    found: list[tuple[int, int, str]] = []
+    occupied: list[tuple[int, int]] = []
+    for alias in sorted(CITY_ALIASES, key=len, reverse=True):
+        for match in re.finditer(rf"\b{re.escape(alias)}\b", ql):
+            start, end = match.span()
+            if any(start < o_end and end > o_start for o_start, o_end in occupied):
+                continue
+            occupied.append((start, end))
+            found.append((start, end, CITY_ALIASES[alias]))
+    found.sort(key=lambda item: item[0])
+    cities: list[str] = []
+    for _, _, canonical in found:
+        if canonical not in cities:
+            cities.append(canonical)
+    return cities
+
+
 def _extract_explicit_city(ql: str) -> Optional[str]:
     """Return canonical city if explicitly named in lowercased query text."""
-    # Check longest aliases first (e.g. 'navi mumbai', 'delhi ncr', 'san francisco')
-    for alias in sorted(CITY_ALIASES, key=len, reverse=True):
-        if re.search(rf"\b{re.escape(alias)}\b", ql):
-            return CITY_ALIASES[alias]
-    return None
+    cities = _extract_explicit_cities(ql)
+    return cities[0] if cities else None
 
 
 def _extract_location_phrase(ql: str) -> tuple[Optional[str], Optional[str]]:
@@ -427,9 +597,9 @@ def fallback_parse_query(query: str) -> ParsedSearchFilters:
     intent: str = "search"
     if _is_visit_questions_query(ql):
         intent = "visit_questions"
-    elif any(word in ql for word in ("trend", "trends", "average rent", "average rate", "rental rate", "avg rent")):
+    elif re.search(r"\b(?:trend|trends|average\s+rent|average\s+rate|rental\s+rate|avg\s+rent)\b", ql):
         intent = "rent_trends"
-    elif any(word in ql for word in ("compare", "comparison", "vs", "versus", "difference between")):
+    elif re.search(r"\b(?:compare|comparison|vs|versus|difference\s+between)\b", ql):
         intent = "compare"
 
     # Extract bedrooms
@@ -464,43 +634,8 @@ def fallback_parse_query(query: str) -> ParsedSearchFilters:
     elif "furnished" in ql:
         furnishing_status = "furnished"
 
-    # Extract budget numbers (handles ₹22,000, 22k, 22000, between 15k and 25k)
-    def parse_amount(num_str: str, suffix: str) -> float:
-        num = float(num_str.replace(",", ""))
-        if suffix.lower() == "k" or num < 200:
-            if suffix.lower() == "k":
-                num *= 1000.0
-        return num
-
-    budget_min: Optional[float] = None
-    budget_max: Optional[float] = None
-
-    between_match = re.search(
-        r"(?:between|from)\s*₹?\s*(\d[\d,]*)\s*(k)?\s*(?:and|to|-)\s*₹?\s*(\d[\d,]*)\s*(k)?",
-        ql,
-    )
-    if between_match:
-        budget_min = parse_amount(between_match.group(1), between_match.group(2) or "")
-        budget_max = parse_amount(between_match.group(3), between_match.group(4) or "")
-    else:
-        max_match = re.search(
-            r"(?:under|below|max|maximum|upto|up to|within|less than|<)\s*₹?\s*(\d[\d,]*)\s*(k)?",
-            ql,
-        )
-        if max_match:
-            budget_max = parse_amount(max_match.group(1), max_match.group(2) or "")
-        else:
-            min_match = re.search(r"(?:above|over|min|minimum|at least|>)\s*₹?\s*(\d[\d,]*)\s*(k)?", ql)
-            if min_match:
-                budget_min = parse_amount(min_match.group(1), min_match.group(2) or "")
-            else:
-                # Standalone currency value like "₹20,000" or "20k"
-                currency_match = re.search(r"(?:₹|rs\.?\s*)(\d[\d,]*)\s*(k)?|\b(\d{2,3})\s*k\b", ql)
-                if currency_match:
-                    if currency_match.group(1):
-                        budget_max = parse_amount(currency_match.group(1), currency_match.group(2) or "")
-                    elif currency_match.group(3):
-                        budget_max = parse_amount(currency_match.group(3), "k")
+    # Extract budget numbers (handles ₹22,000, 22.5k, 1.5 lakh, 15 to 25k, sane rent range)
+    budget_min, budget_max, _min_exp, _max_exp = _extract_budget(ql)
 
     # Extract localities, landmarks & city
     localities: list[str] = []
@@ -529,11 +664,13 @@ def fallback_parse_query(query: str) -> ParsedSearchFilters:
         if inferred_city is None:
             inferred_city = "Gandhinagar"
 
-    explicit_city = _extract_explicit_city(ql)
-    if explicit_city is None and not localities:
+    explicit_cities = _extract_explicit_cities(ql)
+    explicit_city = explicit_cities[0] if explicit_cities else None
+    if not explicit_cities and not localities:
         regex_city, regex_locality = _extract_location_phrase(ql)
         if regex_city:
             explicit_city = regex_city
+            explicit_cities = [regex_city]
         elif regex_locality and regex_locality not in localities:
             localities.append(regex_locality)
 
@@ -545,13 +682,18 @@ def fallback_parse_query(query: str) -> ParsedSearchFilters:
     if not landmark and localities:
         landmark = localities[0]
 
-    city = explicit_city or inferred_city
+    cities = list(explicit_cities)
+    if not cities and inferred_city:
+        cities = [inferred_city]
+    city = cities[0] if cities else None
 
     keywords: list[str] = []
     for canonical, patterns in KEYWORD_PATTERNS:
         if canonical == "furnished" and furnishing_status:
             continue
         if canonical in keywords:
+            continue
+        if _is_negated_in_text(canonical, ql):
             continue
         if any(re.search(pat, ql) for pat in patterns):
             keywords.append(canonical)
@@ -560,6 +702,7 @@ def fallback_parse_query(query: str) -> ParsedSearchFilters:
         intent=intent,  # type: ignore[arg-type]
         localities=localities,
         city=city,
+        cities=cities,
         bedrooms=bedrooms,
         budget_min=budget_min,
         budget_max=budget_max,
@@ -582,7 +725,8 @@ def parse_query_to_filters(
         "Extract ONLY a JSON object with keys: "
         "intent ('search'|'compare'|'rent_trends'|'visit_questions' — use 'visit_questions' ONLY when the user asks for questions to ask a landlord/owner during a property visit), "
         "localities (array of locality/landmark names mentioned by the user), "
-        "city (exact city string e.g. 'Ahmedabad', 'Gandhinagar', 'Surat', or null if omitted), "
+        "city (exact primary city string e.g. 'Ahmedabad', 'Gandhinagar', 'Surat', or null if omitted), "
+        "cities (array of exact city strings if one or more cities are mentioned, e.g. ['Pune', 'Hyderabad']), "
         "bedrooms (integer or null), "
         "budget_min (number in INR or null), "
         "budget_max (number in INR or null), "
@@ -595,10 +739,12 @@ def parse_query_to_filters(
     user_payload = f"<USER_QUERY>\n{query}\n</USER_QUERY>"
     raw = _call_llm(system_prompt, user_payload, expect_json=True)
     parsed: Optional[ParsedSearchFilters] = None
+    llm_data: Optional[dict[str, Any]] = None
     if raw:
         try:
             data = json.loads(_strip_json_fences(raw))
             if isinstance(data, dict):
+                llm_data = data
                 parsed = ParsedSearchFilters.model_validate(data)
         except (json.JSONDecodeError, ValidationError) as exc:
             logger.warning("LLM filter JSON invalid, using deterministic fallback: %s", exc)
@@ -606,21 +752,36 @@ def parse_query_to_filters(
     if parsed is None:
         parsed = fallback_parse_query(query)
     else:
-        # Enrich any city/localities/constraints missed by LLM using deterministic extraction
+        # Enrich only fields omitted/null in the LLM output; do not hijack valid LLM city or intent
+        ql = query.lower()
         det = fallback_parse_query(query)
-        explicit_city = _extract_explicit_city(query.lower())
-        if explicit_city:
-            parsed.city = explicit_city
-        elif parsed.city is None and det.city:
-            parsed.city = det.city
+        det_min, det_max, min_explicit, max_explicit = _extract_budget(ql)
+        llm_has_intent = bool(
+            llm_data and llm_data.get("intent") in ("search", "compare", "rent_trends", "visit_questions")
+        )
+        llm_has_budget_min = bool(llm_data and "budget_min" in llm_data)
+        llm_has_budget_max = bool(llm_data and "budget_max" in llm_data)
+
+        if parsed.city is None and not parsed.cities:
+            if det.cities:
+                parsed.cities = det.cities
+                parsed.city = det.cities[0]
+            elif det.city:
+                parsed.city = det.city
+                parsed.cities = [det.city]
+        elif parsed.cities and not parsed.city:
+            parsed.city = parsed.cities[0]
+        elif parsed.city and not parsed.cities:
+            parsed.cities = [parsed.city]
+
         if not parsed.localities and det.localities:
             parsed.localities = det.localities
         if parsed.landmark is None and det.landmark:
             parsed.landmark = det.landmark
-        if parsed.budget_min is None and det.budget_min is not None:
-            parsed.budget_min = det.budget_min
-        if parsed.budget_max is None and det.budget_max is not None:
-            parsed.budget_max = det.budget_max
+        if parsed.budget_min is None and det_min is not None and (not llm_has_budget_min or min_explicit):
+            parsed.budget_min = det_min
+        if parsed.budget_max is None and det_max is not None and (not llm_has_budget_max or max_explicit):
+            parsed.budget_max = det_max
         if parsed.bedrooms is None and det.bedrooms is not None:
             parsed.bedrooms = det.bedrooms
         if parsed.furnishing_status is None and det.furnishing_status is not None:
@@ -633,12 +794,12 @@ def parse_query_to_filters(
                 if kw.lower() not in existing_kw:
                     parsed.keywords.append(kw)
                     existing_kw.add(kw.lower())
-        if det.intent == "visit_questions" or det.intent != "search":
+        if not llm_has_intent:
             parsed.intent = det.intent
 
     # Merge follow-up refinement context if current query is a narrow property-search follow-up
     if previous_filters is not None and previous_filters.intent != "visit_questions" and parsed.intent == "search":
-        is_refinement = not parsed.localities and parsed.city is None and (
+        is_refinement = not parsed.localities and parsed.city is None and not parsed.cities and (
             parsed.bedrooms is None or parsed.budget_max is None
         )
         if is_refinement and any(
@@ -651,6 +812,8 @@ def parse_query_to_filters(
                 parsed.landmark = previous_filters.landmark
             if parsed.city is None:
                 parsed.city = previous_filters.city
+            if not parsed.cities:
+                parsed.cities = previous_filters.cities or ([previous_filters.city] if previous_filters.city else [])
             if parsed.bedrooms is None:
                 parsed.bedrooms = previous_filters.bedrooms
             if parsed.budget_max is None:
@@ -730,12 +893,35 @@ def _keyword_matches_property(keyword: str, amenities: list[str], prop_text: str
     return kw_compact in prop_text.replace("-", "").replace(" ", "")
 
 
+def _fails_hard_gates(
+    prop: Property,
+    amenities: list[str],
+    filters: ParsedSearchFilters,
+) -> Optional[str]:
+    """Return a failure reason if the listing violates a hard constraint, else None."""
+    rent = float(prop.monthly_rent)
+    if filters.budget_max is not None and rent > filters.budget_max * OVER_BUDGET_TOLERANCE:
+        return f"Exceeds {_format_inr(filters.budget_max)} budget limit"
+
+    if filters.property_type in STRICT_PROPERTY_TYPES:
+        if (prop.property_type or "").lower() != filters.property_type:
+            return f"Property type is {prop.property_type}, not {filters.property_type}"
+
+    if filters.keywords:
+        full_listing_text = " ".join(filter(None, [prop.title, prop.description, *amenities])).lower()
+        for kw in filters.keywords:
+            if _is_negated_in_text(kw, full_listing_text):
+                return f"Listing indicates no {kw}"
+
+    return None
+
+
 def _score_property(
     prop: Property,
     amenities: list[str],
     filters: ParsedSearchFilters,
 ) -> tuple[int, list[str], Optional[str]]:
-    """Deterministic, explainable 0-100 match scoring (NFR-21)."""
+    """Deterministic, explainable 0-100 match scoring with hard constraint gates (NFR-21)."""
     earned = 0.0
     possible = 0.0
     reasons: list[str] = []
@@ -744,10 +930,11 @@ def _score_property(
     prop_text = " ".join(
         filter(None, [prop.title, prop.description, prop.locality, prop.address_line, prop.city, *amenities])
     ).lower()
+    structured_kw_text = (prop.title or "").lower()
     prop_loc = (prop.locality or "").lower()
     prop_city = (prop.city or "").lower()
 
-    # Hierarchy weights: Location (40/35) > Price Range (35) > Specs: BHK (16), Furnishing (8), Type (6) > Amenities (4)
+    # Hierarchy weights: Location (40/35) > Price Range (35) > Specs: BHK (16), Furnishing (8), Type (6) > Amenities (15)
     # 1. Location / Landmark proximity (Priority 1: weight 40, or 35 for city-only)
     distance_note: Optional[str] = None
     target_coords = _resolve_coords(filters.landmark or (filters.localities[0] if filters.localities else None))
@@ -766,6 +953,11 @@ def _score_property(
         else:
             distance_note = f"~{dist_km:.1f} km ({est_min} min) to {target_label}"
 
+    gate_failure = _fails_hard_gates(prop, amenities, filters)
+    if gate_failure is not None:
+        return 0, [gate_failure], distance_note
+
+    target_cities = filters.cities or ([filters.city] if filters.city else [])
     if filters.localities or filters.landmark:
         possible += 40.0
         targets = [t.lower() for t in filters.localities]
@@ -785,11 +977,11 @@ def _score_property(
             elif dist_km <= 7.0:
                 earned += 24.0
                 reasons.append(distance_note or "Reasonable commute")
-        elif filters.city and filters.city.lower() in prop_city:
+        elif any(c.lower() in prop_city for c in target_cities):
             earned += 12.0
-    elif filters.city:
+    elif target_cities:
         possible += 35.0
-        if _text_contains_term(prop_city, filters.city) or _text_contains_term(prop_text, filters.city):
+        if any(_text_contains_term(prop_city, c) or _text_contains_term(prop_text, c) for c in target_cities):
             earned += 35.0
             reasons.append(f"In {prop.city}")
 
@@ -802,7 +994,7 @@ def _score_property(
             if b_min <= rent <= b_max:
                 earned += 35.0
                 reasons.append(f"Within {_format_inr(b_max)} budget")
-            elif rent <= b_max * 1.15 and rent >= b_min:
+            elif rent <= b_max * OVER_BUDGET_TOLERANCE and rent >= b_min:
                 earned += 10.0
                 reasons.append(f"Slightly above {_format_inr(b_max)} budget")
             elif b_min > 0 and rent >= b_min * 0.85 and rent <= b_max:
@@ -841,17 +1033,17 @@ def _score_property(
             earned += 6.0
             reasons.append(prop.property_type.capitalize())
 
-    # 6. Keywords / amenities fit (Priority 4: weight 4)
+    # 6. Keywords / amenities fit (Priority 4: weight 15; match structured amenities & title only)
     if filters.keywords:
-        possible += 4.0
-        matched_kw = [kw for kw in filters.keywords if _keyword_matches_property(kw, amenities, prop_text)]
+        possible += 15.0
+        matched_kw = [kw for kw in filters.keywords if _keyword_matches_property(kw, amenities, structured_kw_text)]
         if matched_kw:
-            earned += 4.0 * (len(matched_kw) / len(filters.keywords))
+            earned += 15.0 * (len(matched_kw) / len(filters.keywords))
             reasons.append(f"Matches: {', '.join(matched_kw[:2])}")
 
     if possible == 0:
-        # Generic query with no hard constraints (e.g. "show homes in Gandhinagar")
-        score = 88
+        # No structured filters: rely on semantic similarity rather than a fabricated base score
+        score = 0
         if not reasons:
             reasons.append(f"{prop.bedrooms} BHK in {prop.locality or prop.city}")
     else:
@@ -886,6 +1078,7 @@ def _has_structured_filters(filters: ParsedSearchFilters) -> bool:
             bool(filters.localities),
             bool(filters.landmark),
             bool(filters.city),
+            bool(filters.cities),
             filters.furnishing_status is not None,
             filters.property_type is not None,
             bool(filters.keywords),
@@ -923,9 +1116,12 @@ def _matches_requested_location(prop: Property, filters: ParsedSearchFilters) ->
     prop_addr = (prop.address_line or "").strip().lower()
     combined = " ".join(part for part in (prop_city, prop_loc, prop_addr) if part)
 
-    if filters.city:
-        target_city = filters.city.strip().lower()
-        return _text_contains_term(prop_city, target_city) or _text_contains_term(combined, target_city)
+    target_cities = filters.cities or ([filters.city] if filters.city else [])
+    if target_cities:
+        return any(
+            _text_contains_term(prop_city, tc) or _text_contains_term(combined, tc)
+            for tc in target_cities
+        )
 
     if filters.localities:
         # Infer parent city if requested localities belong to a known city mapping
@@ -973,6 +1169,7 @@ def search_and_score_properties(
     if (
         effective_filters.budget_max is None
         and effective_filters.city is None
+        and not effective_filters.cities
         and not effective_filters.localities
         and effective_filters.property_type is None
         and effective_filters.intent == "search"
@@ -985,6 +1182,7 @@ def search_and_score_properties(
                 effective_filters.budget_max = float(pref.budget_max)
             if pref.city and effective_filters.city is None:
                 effective_filters.city = pref.city
+                effective_filters.cities = [pref.city]
             if pref.furnishing_status and effective_filters.furnishing_status is None:
                 effective_filters.furnishing_status = pref.furnishing_status  # type: ignore[assignment]
 
@@ -995,7 +1193,7 @@ def search_and_score_properties(
             stats=[],
             exact_hits_found=False,
             applied_min_match_score=min_match_score,
-            location_had_no_listings=bool(effective_filters.city or effective_filters.localities),
+            location_had_no_listings=bool(effective_filters.city or effective_filters.cities or effective_filters.localities),
         )
 
     amenities_by_prop = _load_property_amenities(db, [p.id for p in candidates])
@@ -1009,6 +1207,9 @@ def search_and_score_properties(
     scored: list[tuple[int, float, Property, list[str], Optional[str], Optional[int]]] = []
     for prop in candidates:
         prop_amenities = amenities_by_prop.get(prop.id, [])
+        if _fails_hard_gates(prop, prop_amenities, effective_filters) is not None:
+            continue
+
         rule_score, reasons, distance_note = _score_property(
             prop,
             prop_amenities,
@@ -1025,8 +1226,8 @@ def search_and_score_properties(
                 # Hybrid blend: 70% deterministic constraints + 30% semantic similarity
                 final_score = round(0.70 * rule_score + 0.30 * semantic_score)
             else:
-                # Purely descriptive query: 80% semantic similarity + 20% baseline
-                final_score = round(0.80 * semantic_score + 0.20 * rule_score)
+                # Purely descriptive query: rank directly by relative semantic similarity
+                final_score = semantic_score
             final_score = max(0, min(100, final_score))
             if semantic_score >= 60:
                 reasons.append(f"Semantic similarity: {semantic_score}%")
@@ -1038,8 +1239,8 @@ def search_and_score_properties(
     scored.sort(key=lambda item: (-item[0], item[1]))
     highest_available_score = scored[0][0] if scored else None
 
-    # Keep only properties strictly above min_match_score; already sorted by matchScore DESC, monthly_rent ASC
-    selected = [item for item in scored if item[0] > min_match_score]
+    # Keep top matched properties strictly above min_match_score
+    selected = [item for item in scored if item[0] > min_match_score][:MAX_RETURNED_RESULTS]
     exact_hits_found = len(selected) > 0
 
     suggested_threshold: Optional[int] = None
@@ -1139,6 +1340,13 @@ def generate_assistant_response(
                 f"Try searching another nearby area or city, or adjusting your filters."
             )
 
+        if not _has_structured_filters(filters) and highest_available_score == 0:
+            return (
+                "I couldn't find enough specific criteria or semantic signal to rank listings reliably. "
+                "Please narrow your search with a city or locality, monthly budget, bedroom count, or property type "
+                "(for example: '2 BHK in Kudasan under ₹22,000')."
+            )
+
         relax_hint = _build_relaxation_suggestions(filters)
         if highest_available_score is not None and suggested_threshold is not None and suggested_match_count > 0:
             listing_word = "listing" if suggested_match_count == 1 else "listings"
@@ -1178,7 +1386,7 @@ def generate_assistant_response(
                 "matchScore": c.matchScore,
                 "reasons": c.match_reasons,
             }
-            for c in cards
+            for c in cards[:MAX_LLM_GROUNDING_PROPERTIES]
         ],
     }
     system_prompt = (
@@ -1217,6 +1425,8 @@ def generate_assistant_response(
         if filters.city and filters.city.lower() not in {l.lower() for l in filters.localities}:
             loc_text += f" in {filters.city}"
         constraint_bits.append(loc_text)
+    elif len(filters.cities) > 1:
+        constraint_bits.append(f"in {' or '.join(filters.cities[:3])}")
     elif filters.city:
         constraint_bits.append(f"in {filters.city}")
     if filters.budget_max is not None:

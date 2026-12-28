@@ -377,8 +377,8 @@ def test_semantic_retrieval_matches_vague_query_without_exact_keywords(sem_env):
     assert len(props) == 1
     assert props[0]["id"] == str(calm_home.id)
     assert props[0]["semanticScore"] == 100
-    # 80% semantic (100) + 20% baseline (88) = 98
-    assert props[0]["matchScore"] == 98
+    # Pure semantic ranking without fabricated base score: 100
+    assert props[0]["matchScore"] == 100
     assert "Semantic similarity: 100%" in props[0]["match_reasons"]
 
 

@@ -11,6 +11,7 @@ class ParsedSearchFilters(BaseModel):
     intent: Literal["search", "compare", "rent_trends", "visit_questions"] = "search"
     localities: list[str] = Field(default_factory=list)
     city: Optional[str] = None
+    cities: list[str] = Field(default_factory=list)
     bedrooms: Optional[int] = Field(default=None, ge=0, le=10)
     budget_min: Optional[float] = Field(default=None, ge=0)
     budget_max: Optional[float] = Field(default=None, ge=0)
@@ -20,7 +21,7 @@ class ParsedSearchFilters(BaseModel):
     property_name: Optional[str] = None
     keywords: list[str] = Field(default_factory=list)
 
-    @field_validator("localities", "keywords", mode="before")
+    @field_validator("localities", "cities", "keywords", mode="before")
     @classmethod
     def ensure_string_list(cls, value):
         if value is None:
@@ -69,6 +70,10 @@ class ParsedSearchFilters(BaseModel):
     def validate_budget_range(self):
         if self.budget_min is not None and self.budget_max is not None and self.budget_min > self.budget_max:
             self.budget_min, self.budget_max = self.budget_max, self.budget_min
+        if self.cities and not self.city:
+            self.city = self.cities[0]
+        elif self.city and not self.cities:
+            self.cities = [self.city]
         return self
 
 

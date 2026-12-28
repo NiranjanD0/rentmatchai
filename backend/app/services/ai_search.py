@@ -347,8 +347,9 @@ def _call_llm(system_prompt: str, user_payload: str, expect_json: bool = False) 
     if settings.GEMINI_API_KEY:
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{settings.GEMINI_MODEL}:generateContent?key={settings.GEMINI_API_KEY}"
+            f"{settings.GEMINI_MODEL}:generateContent"
         )
+        headers = {"x-goog-api-key": settings.GEMINI_API_KEY}
         gen_config: dict[str, Any] = {"temperature": 0.2 if expect_json else 0.4}
         if expect_json:
             gen_config["responseMimeType"] = "application/json"
@@ -359,7 +360,7 @@ def _call_llm(system_prompt: str, user_payload: str, expect_json: bool = False) 
         }
         try:
             with httpx.Client(timeout=timeout) as client:
-                resp = client.post(url, json=body)
+                resp = client.post(url, json=body, headers=headers)
                 resp.raise_for_status()
                 data = resp.json()
                 candidates = data.get("candidates") or []
@@ -368,8 +369,10 @@ def _call_llm(system_prompt: str, user_payload: str, expect_json: bool = False) 
                     text_out = "".join(part.get("text", "") for part in parts).strip()
                     if text_out:
                         return text_out
+        except httpx.HTTPStatusError as exc:
+            logger.warning("Gemini request failed with HTTP status %s, falling back.", exc.response.status_code)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Gemini request failed, falling back: %s", exc)
+            logger.warning("Gemini request failed (%s), falling back.", type(exc).__name__)
 
     if settings.OPENAI_API_KEY:
         headers = {

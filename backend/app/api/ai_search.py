@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime, timezone
+import threading
+import time
 from typing import Optional
 from uuid import UUID
 
@@ -9,6 +12,7 @@ from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
+from app.core.config import settings
 from app.core.database import get_db
 from app.db.models import SearchMessage, SearchSession, User
 from app.schemas.ai_search import (
@@ -33,6 +37,33 @@ from app.services.ai_search import (
 from app.services.visit_questions import handle_visit_questions_turn
 
 router = APIRouter()
+
+_RATE_LIMIT_WINDOW_SECONDS = 60.0
+_rate_limit_lock = threading.Lock()
+_rate_limit_buckets: dict[str, deque[float]] = {}
+
+
+def _enforce_search_rate_limit(user_id: UUID) -> None:
+    """Thread-safe per-user sliding-window rate limit protecting LLM/embedding endpoints."""
+    limit = max(1, int(settings.AI_SEARCH_RATE_LIMIT_PER_MINUTE))
+    now = time.monotonic()
+    cutoff = now - _RATE_LIMIT_WINDOW_SECONDS
+    key = str(user_id)
+    with _rate_limit_lock:
+        bucket = _rate_limit_buckets.get(key)
+        if bucket is None:
+            bucket = deque()
+            _rate_limit_buckets[key] = bucket
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            retry_after = max(1, int(_RATE_LIMIT_WINDOW_SECONDS - (now - bucket[0])) + 1)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Rate limit exceeded. Maximum {limit} AI search requests per minute.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        bucket.append(now)
 
 
 def _serialize_session_item(session: SearchSession) -> SearchHistoryItemResponse:
@@ -138,15 +169,18 @@ def run_ai_search(
     current_user: User = Depends(get_current_user),
 ):
     """Parse a natural-language search query, match & score DB properties, and persist the chat turn."""
+    _enforce_search_rate_limit(current_user.id)
+
     previous_filters: Optional[ParsedSearchFilters] = None
     session_property_ids: list[UUID] = []
+    existing_session: Optional[SearchSession] = None
     if payload.session_id is not None:
-        session = _get_owned_session(db, payload.session_id, current_user.id)
-        session_property_ids = _extract_session_property_ids(db, session.id)
+        existing_session = _get_owned_session(db, payload.session_id, current_user.id)
+        session_property_ids = _extract_session_property_ids(db, existing_session.id)
         recent_assistants = (
             db.execute(
                 select(SearchMessage)
-                .where(SearchMessage.session_id == session.id, SearchMessage.role == "assistant")
+                .where(SearchMessage.session_id == existing_session.id, SearchMessage.role == "assistant")
                 .order_by(SearchMessage.created_at.desc())
                 .limit(10)
             )
@@ -163,15 +197,8 @@ def run_ai_search(
             if candidate_filters.intent != "visit_questions":
                 previous_filters = candidate_filters
                 break
-    else:
-        session = SearchSession(
-            user_id=current_user.id,
-            title=derive_session_title(payload.query),
-            preview_prompt=payload.query,
-        )
-        db.add(session)
-        db.flush()
 
+    # Perform all external LLM/embedding/geocoding calls before opening a DB write transaction
     filters = parse_query_to_filters(payload.query, previous_filters=previous_filters)
     if payload.property_id is not None or filters.intent == "visit_questions":
         filters.intent = "visit_questions"
@@ -219,6 +246,17 @@ def run_ai_search(
         highest_score = outcome.highest_available_score
         suggested_thresh = outcome.suggested_threshold
         suggested_count = outcome.suggested_match_count
+
+    if existing_session is not None:
+        session = existing_session
+    else:
+        session = SearchSession(
+            user_id=current_user.id,
+            title=derive_session_title(payload.query),
+            preview_prompt=payload.query,
+        )
+        db.add(session)
+        db.flush()
 
     user_msg = SearchMessage(
         session_id=session.id,

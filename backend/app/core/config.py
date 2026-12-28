@@ -3,10 +3,11 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
+DEFAULT_SECRET_KEY = "change-me-in-production-use-a-long-random-string"
 
 
 class Settings(BaseSettings):
@@ -27,12 +28,13 @@ class Settings(BaseSettings):
         "http://127.0.0.1:3000",
         "https://rentmatch.vercel.app",
     ]
+    CORS_ORIGIN_REGEX: str | None = r"https://rentmatch(?:-[a-z0-9-]+)?\.vercel\.app"
 
     DATABASE_URL: str = "postgresql+psycopg2://rentmatch:rentmatch@localhost:5432/rentmatch"
     TEST_DATABASE_URL: str = "postgresql+psycopg2://rentmatch:rentmatch@localhost:5432/rentmatch_test"
     DB_ECHO: bool = False
 
-    SECRET_KEY: str = "change-me-in-production-use-a-long-random-string"
+    SECRET_KEY: str = DEFAULT_SECRET_KEY
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
@@ -44,6 +46,7 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: str | None = None
     OPENAI_MODEL: str = "gpt-4o-mini"
     LLM_TIMEOUT_SECONDS: float = 8.0
+    AI_SEARCH_RATE_LIMIT_PER_MINUTE: int = 20
     GOOGLE_MAPS_API_KEY: str | None = None
 
     # Email / Resend & OTP (Password Reset + Welcome)
@@ -73,6 +76,14 @@ class Settings(BaseSettings):
         if value.startswith("postgresql://"):
             value = "postgresql+psycopg2://" + value[len("postgresql://"):]
         return value
+
+    @model_validator(mode="after")
+    def validate_production_secret(self):
+        if self.ENVIRONMENT.strip().lower() == "production" and self.SECRET_KEY == DEFAULT_SECRET_KEY:
+            raise ValueError(
+                "SECRET_KEY must be set to a strong unique value when ENVIRONMENT is 'production'."
+            )
+        return self
 
 
 @lru_cache

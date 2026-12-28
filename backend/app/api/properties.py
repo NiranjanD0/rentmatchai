@@ -665,11 +665,10 @@ def get_properties(
         description="Filter by amenities (comma-separated or repeated query params)",
     ),
 ):
-    """Fetch a list of properties with optional filters and pagination."""
-    query = db.query(Property)
-    
-    if status:
-        query = query.filter(Property.status == status)
+    """Fetch published properties with optional filters and deterministic pagination."""
+    if status and status != "published":
+        return []
+    query = db.query(Property).filter(Property.status == "published")
     if city:
         query = query.filter(Property.city.ilike(f"%{city}%"))
     if property_type:
@@ -697,7 +696,10 @@ def get_properties(
         )
         query = query.filter(amenity_match_exists)
 
-    return _serialize_properties_with_images(db, query.offset(skip).limit(limit).all())
+    return _serialize_properties_with_images(
+        db,
+        query.order_by(Property.created_at.desc(), Property.id.desc()).offset(skip).limit(limit).all(),
+    )
 
 @router.get("/mine", response_model=List[PropertyResponse])
 def get_my_properties(
@@ -710,9 +712,9 @@ def get_my_properties(
 
 @router.get("/{property_id}", response_model=PropertyResponse)
 def get_property(property_id: UUID, db: Session = Depends(get_db)):
-    """Fetch a single property by its UUID."""
+    """Fetch a single published property by its UUID."""
     prop = db.query(Property).filter(Property.id == property_id).first()
-    if not prop:
+    if not prop or prop.status != "published":
         raise HTTPException(status_code=404, detail="Property not found")
     return _serialize_properties_with_images(db, [prop])[0]
 
